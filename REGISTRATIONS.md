@@ -20,7 +20,7 @@ below is the contract for these routes.)
 
 The editor tab "Inscripciones" has an edit icon per row. It calls `GET /sites/:slug/registrations/:id/edit-link`
 and opens the returned link: the same `?edit=<id>.<k>` page and form the visitor gets by email, and it saves
-through the same `PUT`/`DELETE /api/register/:id`. The emailed secret is stored only as a hash, so it cannot be
+through the same `PUT`/`DELETE /api/register/:id`. The link opens on the same page the visitor registered from (event or event-group page, on the site's custom domain when it has one): that page URL is stored in the encrypted blob at sign-up and only if its host is one of the site's own. Registrations made before this was stored open on the site root (custom domain if any), which also shows the edit form. The emailed secret is stored only as a hash, so it cannot be
 re-created, and it is not rotated (the visitor's own link keeps working). Instead `k` is a stateless token,
 `HMAC(site key, id + UTC day)` (HKDF info `parroquia-reg-admin`), accepted on the day it is issued and the
 next (24 to 48 h). Only an authenticated editor/admin of the registration's site can get one. The visitor
