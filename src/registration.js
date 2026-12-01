@@ -97,6 +97,8 @@ export async function siteKeys(env, slug) {
   return {
     enc: await derive('parroquia-reg-enc', { name: 'AES-GCM', length: 256 }, ['encrypt', 'decrypt']),
     mac: await derive('parroquia-reg-mac', { name: 'HMAC', hash: 'SHA-256', length: 256 }, ['sign']),
+    // Signs the editor-issued edit links (see adminEditToken).
+    adm: await derive('parroquia-reg-admin', { name: 'HMAC', hash: 'SHA-256', length: 256 }, ['sign']),
   };
 }
 
@@ -126,6 +128,26 @@ export async function open(keys, slug, id, row) {
 export async function emailDigest(keys, email) {
   const sig = await crypto.subtle.sign('HMAC', keys.mac, enc.encode(normalizeEmail(email)));
   return toHex(new Uint8Array(sig));
+}
+
+// Edit links issued to an editor (the "edit" icon in the editor's registrations tab).
+// The emailed secret is only stored as a hash, so it cannot be re-created. Instead of
+// rotating it (which would break the link in the visitor's inbox) the editor gets a
+// stateless token: HMAC(site key, id + UTC day), 64 hex chars like the emailed secret, so the
+// public form needs no change. It is accepted on the day it was issued and the next one
+// (24 to 48 h) and is only ever handed out to an authenticated editor of the site.
+const DAY_MS = 86_400_000;
+export async function adminEditToken(keys, id, now = Date.now()) {
+  const day = Math.floor(now / DAY_MS);
+  const sig = await crypto.subtle.sign('HMAC', keys.adm, enc.encode(`edit|${id}|${day}`));
+  return toHex(new Uint8Array(sig));
+}
+
+async function validAdminToken(keys, id, token, now = Date.now()) {
+  for (const t of [now, now - DAY_MS]) {
+    if (timingSafeEqual(await adminEditToken(keys, id, t), token)) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -439,17 +461,19 @@ async function createRegistration(env, request, ctx) {
   return json({ ok: true, id, emailSent: sent.ok }, 201);
 }
 
-// Loads a row and checks the edit secret. Returns { row } or { res }.
+// Loads a row and checks the edit secret: the one emailed to the visitor, or a token issued
+// to an editor of the site (adminEditToken). Returns { row, viaEditor } or { res }.
 async function loadWithSecret(env, id, secret) {
   if (!db(env)) return { res: json({ error: 'registrations not configured' }, 503) };
   if (!/^[0-9a-f]{32}$/.test(id) || typeof secret !== 'string' || !/^[0-9a-f]{64}$/.test(secret)) {
     return { res: json({ error: 'not found' }, 404) };
   }
   const row = await db(env).prepare('SELECT * FROM registrations WHERE id = ?').bind(id).first();
-  if (!row || !timingSafeEqual(row.secret_hash, await sha256Hex(secret))) {
-    return { res: json({ error: 'not found' }, 404) };
-  }
-  return { row };
+  if (!row) return { res: json({ error: 'not found' }, 404) };
+  if (timingSafeEqual(row.secret_hash, await sha256Hex(secret))) return { row, viaEditor: false };
+  const keys = await siteKeys(env, row.site);
+  if (keys && (await validAdminToken(keys, id, secret))) return { row, viaEditor: true };
+  return { res: json({ error: 'not found' }, 404) };
 }
 
 async function getRegistration(env, id, url) {
@@ -556,6 +580,20 @@ export async function listRegistrations(env, slug, url) {
     });
   }
   return json({ ok: true, slug, total: items.length, people: items.reduce((n, i) => n + i.people, 0), registrations: items });
+}
+
+// GET /sites/:slug/registrations/:id/edit-link (caller already authorized for `slug`).
+// Returns the same kind of link the visitor gets by email, for an editor to fix a registration.
+// It opens the public edit form, saves like a visitor's own edit and sends the visitor no email.
+export async function registrationEditLink(env, slug, id) {
+  if (!db(env)) return json({ error: 'registrations not configured' }, 503);
+  const keys = await siteKeys(env, slug);
+  if (!keys) return json({ error: 'registrations not configured' }, 503);
+  if (!/^[0-9a-f]{32}$/.test(id)) return json({ error: 'not found' }, 404);
+  const row = await db(env).prepare('SELECT id FROM registrations WHERE id = ? AND site = ?').bind(id, slug).first();
+  if (!row) return json({ error: 'not found' }, 404);
+  const hostnames = await allowedHostnames(env, slug);
+  return json({ ok: true, link: editLink(undefined, slug, hostnames, id, await adminEditToken(keys, id)) });
 }
 
 // Retention: personal data is not kept forever. Called by the daily cron.

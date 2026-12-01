@@ -362,6 +362,83 @@ describe('GET /sites/:slug/registrations (organizers)', () => {
   });
 });
 
+describe('GET /sites/:slug/registrations/:id/edit-link (editor edits a registration)', () => {
+  async function withEditor() {
+    const s = await setup();
+    await call(s.env, s.ctx, 'POST', '/api/register', payload());
+    const id = s.env.REGDB._sqlite.prepare('SELECT id FROM registrations').get().id;
+    const { token } = await seedEditor(s.r2, s.env, 'ed@example.com', 'demo');
+    const link = (rid = id, auth = token) =>
+      handler.fetch(
+        new Request(`https://api.parroquia.app/sites/demo/registrations/${rid}/edit-link`, { headers: auth ? { Authorization: `Bearer ${auth}` } : {} }),
+        s.env,
+        s.ctx,
+      );
+    return { ...s, id, token, link };
+  }
+
+  it('requires an editor/admin token', async () => {
+    const { link } = await withEditor();
+    expect((await link(undefined, null)).status).toBe(401);
+  });
+
+  it('returns a link in the visitor-link format that edits and cancels like the emailed one', async () => {
+    const { env, ctx, id, link } = await withEditor();
+    const out = await (await link()).json();
+    const m = /^https:\/\/demo\.parroquia\.app\/\?edit=([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(out.link);
+    expect(m && m[1]).toBe(id);
+    const k = m[2];
+    const got = await (await call(env, ctx, 'GET', `/api/register/${id}?k=${k}`)).json();
+    expect(got).toMatchObject({ name: 'Ana Pérez', people: 12 });
+    sent.length = 0;
+    const put = await call(env, ctx, 'PUT', `/api/register/${id}`, { k, name: 'Ana P.', phone: '600111222', email: 'ana@example.com', people: 9, notes: 'corregido' });
+    expect(put.status).toBe(200);
+    expect(sent).toHaveLength(0); // the visitor is not emailed
+    expect(await (await call(env, ctx, 'GET', `/api/register/${id}?k=${k}`)).json()).toMatchObject({ name: 'Ana P.', people: 9 });
+    expect((await call(env, ctx, 'DELETE', `/api/register/${id}?k=${k}`)).status).toBe(200);
+  });
+
+  it('keeps the visitor\'s own emailed link working', async () => {
+    const s = await setup();
+    await call(s.env, s.ctx, 'POST', '/api/register', payload());
+    const m = /edit=([0-9a-f]{32})\.([0-9a-f]{64})/.exec(sent[0].text);
+    const { token } = await seedEditor(s.r2, s.env, 'ed@example.com', 'demo');
+    await handler.fetch(new Request(`https://api.parroquia.app/sites/demo/registrations/${m[1]}/edit-link`, { headers: { Authorization: `Bearer ${token}` } }), s.env, s.ctx);
+    expect((await call(s.env, s.ctx, 'GET', `/api/register/${m[1]}?k=${m[2]}`)).status).toBe(200);
+  });
+
+  it('404s for an unknown id or a malformed id', async () => {
+    const { link } = await withEditor();
+    expect((await link('f'.repeat(32))).status).toBe(404);
+    expect((await link('nope')).status).toBe(404);
+  });
+
+  it('a token is bound to its registration and expires after the next UTC day', async () => {
+    const { env, ctx, id, link } = await withEditor();
+    await call(env, ctx, 'POST', '/api/register', payload({ name: 'Otro', email: 'otro@example.com' }));
+    const other = env.REGDB._sqlite.prepare('SELECT id FROM registrations WHERE id != ?').get(id).id;
+    const k = (await (await link()).json()).link.split('.').pop();
+    expect((await call(env, ctx, 'GET', `/api/register/${other}?k=${k}`)).status).toBe(404);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 86_400_000);
+      expect((await call(env, ctx, 'GET', `/api/register/${id}?k=${k}`)).status).toBe(200);
+      vi.setSystemTime(Date.now() + 2 * 86_400_000);
+      expect((await call(env, ctx, 'GET', `/api/register/${id}?k=${k}`)).status).toBe(404);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not leak other sites\' registrations to this site\'s editor', async () => {
+    const { r2, env, ctx, id } = await withEditor();
+    await seedSiteMarker(r2, 'other');
+    const { token } = await seedEditor(r2, env, 'ed2@example.com', 'other');
+    const res = await handler.fetch(new Request(`https://api.parroquia.app/sites/other/registrations/${id}/edit-link`, { headers: { Authorization: `Bearer ${token}` } }), env, ctx);
+    expect(res.status).toBe(404);
+  });
+});
+
 describe('retention', () => {
   it('purges registrations not updated within REG_RETENTION_DAYS', async () => {
     const { env, ctx } = await setup();

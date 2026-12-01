@@ -11,9 +11,21 @@ below is the contract for these routes.)
 | PUT    | `/api/register/:id` | secret in body | `{ k, name, phone, email, people, notes? }`: update | `200 { ok }` / `400/404/503` |
 | DELETE | `/api/register/:id?k=<secret>` | secret from the emailed link | cancel | `200 { ok }` / `404/503` |
 | GET    | `/sites/:slug/registrations` | `Bearer editor | admin` | optional `?event=<key>`, `?format=csv`: organizers read their decrypted sign-ups | `200 { ok, slug, total, people, registrations }` / `401/403/503` |
+| GET    | `/sites/:slug/registrations/:id/edit-link` | `Bearer editor | admin` | edit link for one registration, to fix it on a visitor's behalf | `200 { ok, link }` / `401/403/404/503` |
 | GET    | `/sites/:slug/registrations/subscription` | `Bearer editor` | is the calling editor subscribed to organizer notifications? | `200 { ok, subscribed }` / `400/401/403/503` |
 | PUT    | `/sites/:slug/registrations/subscription` | `Bearer editor` | subscribe the calling editor | `200 { ok, subscribed: true }` |
 | DELETE | `/sites/:slug/registrations/subscription` | `Bearer editor` | unsubscribe | `200 { ok, subscribed: false }` |
+
+## Editors editing a registration
+
+The editor tab "Inscripciones" has an edit icon per row. It calls `GET /sites/:slug/registrations/:id/edit-link`
+and opens the returned link: the same `?edit=<id>.<k>` page and form the visitor gets by email, and it saves
+through the same `PUT`/`DELETE /api/register/:id`. The emailed secret is stored only as a hash, so it cannot be
+re-created, and it is not rotated (the visitor's own link keeps working). Instead `k` is a stateless token,
+`HMAC(site key, id + UTC day)` (HKDF info `parroquia-reg-admin`), accepted on the day it is issued and the
+next (24 to 48 h). Only an authenticated editor/admin of the registration's site can get one. The visitor
+receives no email: edits never email the visitor (only new registrations send a confirmation). Organizer
+notification subscribers are still told about the change, as for any edit.
 
 ## Storage: Cloudflare D1
 
