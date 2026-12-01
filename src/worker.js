@@ -4,7 +4,7 @@
 import base, { validateSlug, authorizeAdminOrEditor } from './index.js';
 import { handleMcp, corsPreflight } from './mcp.js';
 import * as oauth from './mcp-oauth.js';
-import { handleRegister, listRegistrations, purgeRegistrations } from './registration.js';
+import { handleRegister, listRegistrations, registrationEditLink, purgeRegistrations } from './registration.js';
 import { handleSubscription } from './registration-notify.js';
 import { guardRequest } from './guards.js';
 import { runStatsReport, runStatsMaintenance } from './site-stats.js';
@@ -38,7 +38,8 @@ export default {
       const isRegister = p === '/api/register' || p.startsWith('/api/register/');
       const isRegList = m === 'GET' && /^\/sites\/[^/]+\/registrations\/?$/.test(p);
       const isRegSub = ['GET', 'PUT', 'DELETE'].includes(m) && /^\/sites\/[^/]+\/registrations\/subscription\/?$/.test(p);
-      if (isRegister || isRegList || isRegSub) {
+      const isRegLink = m === 'GET' && /^\/sites\/[^/]+\/registrations\/[^/]+\/edit-link\/?$/.test(p);
+      if (isRegister || isRegList || isRegSub || isRegLink) {
         try {
           const segments = decodeSegments(p);
           if (isRegister) {
@@ -49,6 +50,7 @@ export default {
             if (!validateSlug(slug)) return new Response('Invalid slug', { status: 400 });
             const auth = await authorizeAdminOrEditor(env, slug, request);
             if (!auth.ok) return Response.json({ error: auth.error }, { status: auth.status });
+            if (isRegLink) return await registrationEditLink(env, slug, segments[3]);
             return await (isRegSub ? handleSubscription(env, slug, request) : listRegistrations(env, slug, url));
           }
         } catch (e) {
