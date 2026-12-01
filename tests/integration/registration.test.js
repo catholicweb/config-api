@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import handler from '../../src/worker.js';
+import { siteKeys, seal, open } from '../../src/registration.js';
 import { MockR2, makeCtx, makeTestEnv, seedEditor, seedSiteMarker } from '../helpers/integration.js';
 
 function makeD1() {
@@ -385,7 +386,7 @@ describe('GET /sites/:slug/registrations/:id/edit-link (editor edits a registrat
   it('returns a link in the visitor-link format that edits and cancels like the emailed one', async () => {
     const { env, ctx, id, link } = await withEditor();
     const out = await (await link()).json();
-    const m = /^https:\/\/demo\.parroquia\.app\/\?edit=([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(out.link);
+    const m = /^https:\/\/demo\.parroquia\.app\/catequesis\/\?edit=([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(out.link);
     expect(m && m[1]).toBe(id);
     const k = m[2];
     const got = await (await call(env, ctx, 'GET', `/api/register/${id}?k=${k}`)).json();
@@ -428,6 +429,46 @@ describe('GET /sites/:slug/registrations/:id/edit-link (editor edits a registrat
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  async function customDomain(pageUrl) {
+    const s = await setup();
+    await s.r2.put('demo/config.json', JSON.stringify({ dev: { siteurl: 'https://www.parroquiademo.org' } }));
+    turnstile = { ...GOOD, hostname: 'www.parroquiademo.org' };
+    expect((await call(s.env, s.ctx, 'POST', '/api/register', payload({ pageUrl }))).status).toBe(201);
+    const id = s.env.REGDB._sqlite.prepare('SELECT id FROM registrations').get().id;
+    const { token } = await seedEditor(s.r2, s.env, 'ed@example.com', 'demo');
+    const link = async () =>
+      (await (await handler.fetch(new Request(`https://api.parroquia.app/sites/demo/registrations/${id}/edit-link`, { headers: { Authorization: `Bearer ${token}` } }), s.env, s.ctx)).json()).link;
+    return { ...s, id, link };
+  }
+
+  it('opens on the page (custom domain included) the visitor registered from, and keeps it after edits', async () => {
+    const { env, ctx, id, link } = await customDomain('https://www.parroquiademo.org/izotz-pista/?register=x#top');
+    const first = await link();
+    expect(first).toMatch(/^https:\/\/www\.parroquiademo\.org\/izotz-pista\/\?edit=[0-9a-f]{32}\.[0-9a-f]{64}$/);
+    const k = first.split('.').pop();
+    const put = await call(env, ctx, 'PUT', `/api/register/${id}`, { k, name: 'Ana', phone: '600111222', email: 'ana@example.com', people: 2 });
+    expect(put.status).toBe(200);
+    expect(await link()).toMatch(/^https:\/\/www\.parroquiademo\.org\/izotz-pista\/\?edit=/);
+  });
+
+  it('opens on the custom domain root for a registration made before the page was stored', async () => {
+    const { env, id, link } = await customDomain('https://www.parroquiademo.org/izotz-pista/');
+    const keys = await siteKeys(env, 'demo');
+    const row = env.REGDB._sqlite.prepare('SELECT iv, data FROM registrations WHERE id = ?').get(id);
+    const data = await open(keys, 'demo', id, row);
+    delete data.pageUrl;
+    const sealed = await seal(keys, 'demo', id, data);
+    env.REGDB._sqlite.prepare('UPDATE registrations SET iv = ?, data = ? WHERE id = ?').run(sealed.iv, sealed.data, id);
+    expect(await link()).toMatch(/^https:\/\/www\.parroquiademo\.org\/\?edit=/);
+  });
+
+  it('never stores or links a page on a host that is not the site\'s own', async () => {
+    const { link } = await customDomain('https://evil.example/phish/');
+    const l = await link();
+    expect(l.startsWith('https://www.parroquiademo.org/?edit=')).toBe(true);
+    expect(l).not.toContain('evil.example');
   });
 
   it('does not leak other sites\' registrations to this site\'s editor', async () => {

@@ -358,17 +358,39 @@ export async function sendRegistrationEmail(env, to, mail, brand) {
   return { ok: false, error };
 }
 
-// Edit link base: the page the visitor registered from, but only when its host
-// is one of the site's own hostnames (a caller-supplied URL must never make the
-// email point at a third-party site). Falls back to the site root.
-function editLink(pageUrl, slug, hostnames, id, secret) {
-  let base = `https://${slug}.parroquia.app/`;
+// The page the visitor registered from (origin + path), but only when its host is one of the
+// site's own hostnames: a caller-supplied URL must never make an email (or an editor's link)
+// point at a third-party site. '' when missing or not acceptable.
+function ownPageUrl(pageUrl, hostnames) {
   try {
     const u = new URL(String(pageUrl));
-    if (u.protocol === 'https:' && hostnames.has(u.hostname.toLowerCase())) base = `${u.origin}${u.pathname}`;
+    if (u.protocol === 'https:' && hostnames.has(u.hostname.toLowerCase())) {
+      const page = `${u.origin}${u.pathname}`;
+      return page.length <= 500 ? page : '';
+    }
   } catch {
-    /* keep fallback */
+    /* not a URL */
   }
+  return '';
+}
+
+// Root of the site: its custom domain (config.json dev.siteurl) when it has one, else <slug>.parroquia.app.
+function siteRoot(slug, cfg) {
+  try {
+    const siteurl = cfg?.dev?.siteurl;
+    if (typeof siteurl === 'string' && siteurl) {
+      const u = new URL(/^https?:\/\//i.test(siteurl) ? siteurl : `https://${siteurl}`);
+      if (u.hostname) return `https://${u.hostname.toLowerCase()}/`;
+    }
+  } catch {
+    /* unreadable config: keep the default subdomain */
+  }
+  return `https://${slug}.parroquia.app/`;
+}
+
+// Edit link base: the page the visitor registered from, else `fallback`, else the site root.
+function editLink(pageUrl, slug, hostnames, id, secret, fallback) {
+  const base = ownPageUrl(pageUrl, hostnames) || fallback || `https://${slug}.parroquia.app/`;
   return `${base}?edit=${encodeURIComponent(`${id}.${secret}`)}`;
 }
 
@@ -428,7 +450,8 @@ async function createRegistration(env, request, ctx) {
   const secret = generateToken();
   const eventLabel = str(d.eventLabel, LIMITS.label) || d.event;
   const lang = str(d.lang, 12);
-  const sealed = await seal(keys, slug, id, { ...fields, lang });
+  // pageUrl (the event / type page) lets an editor's edit link open on that same page.
+  const sealed = await seal(keys, slug, id, { ...fields, lang, pageUrl: ownPageUrl(d.pageUrl, hostnames) });
   // Never store something we could not read back (wrong/rotated key, crypto fault).
   const check = await open(keys, slug, id, sealed).catch(() => null);
   if (!check || check.email !== fields.email) {
@@ -502,7 +525,7 @@ async function updateRegistration(env, id, request, ctx) {
   if (!keys) return json({ error: 'registrations not configured' }, 503);
   const prev = await open(keys, row.site, id, row);
   const f = checked.fields;
-  const sealed = await seal(keys, row.site, id, { ...f, extra: f.extra ?? prev?.extra ?? [], lang: prev?.lang || '' });
+  const sealed = await seal(keys, row.site, id, { ...f, extra: f.extra ?? prev?.extra ?? [], lang: prev?.lang || '', pageUrl: prev?.pageUrl || '' });
   const check = await open(keys, row.site, id, sealed).catch(() => null);
   if (!check || check.email !== f.email) return json({ error: 'could not save registration' }, 500);
   const r = await db(env)
@@ -590,10 +613,14 @@ export async function registrationEditLink(env, slug, id) {
   const keys = await siteKeys(env, slug);
   if (!keys) return json({ error: 'registrations not configured' }, 503);
   if (!/^[0-9a-f]{32}$/.test(id)) return json({ error: 'not found' }, 404);
-  const row = await db(env).prepare('SELECT id FROM registrations WHERE id = ? AND site = ?').bind(id, slug).first();
+  const row = await db(env).prepare('SELECT * FROM registrations WHERE id = ? AND site = ?').bind(id, slug).first();
   if (!row) return json({ error: 'not found' }, 404);
-  const hostnames = await allowedHostnames(env, slug);
-  return json({ ok: true, link: editLink(undefined, slug, hostnames, id, await adminEditToken(keys, id)) });
+  const cfg = await loadSiteConfig(env, slug);
+  const hostnames = await allowedHostnames(env, slug, cfg);
+  // Same page the visitor registered from (stored with the registration). Registrations made before
+  // that was stored open on the site's root, which also shows the edit form.
+  const page = (await open(keys, slug, id, row))?.pageUrl;
+  return json({ ok: true, link: editLink(page, slug, hostnames, id, await adminEditToken(keys, id), siteRoot(slug, cfg)) });
 }
 
 // Retention: personal data is not kept forever. Called by the daily cron.
