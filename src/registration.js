@@ -38,6 +38,9 @@ import {
 } from './index.js';
 import { notifySubscribers } from './registration-notify.js';
 import { DEFAULT_BRAND, siteBranding, brandedFrom } from './branding.js';
+import { registrationRules, closedReason, chosenOptions, hasUnknownOption, capacityWhere, parseOption } from './registration-limits.js';
+import { ensureChoicesColumn, backfillChoices, availability } from './registration-capacity.js';
+import { removeWaitlistEntries, joinWaitlist, getAvailability, purgeWaitlist } from './registration-waitlist.js';
 
 export const REG_ACTION = 'register';
 export const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
@@ -221,11 +224,11 @@ export async function verifyTurnstile(env, token, ip, hostnames) {
 // Validation
 // ---------------------------------------------------------------------------
 
-const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+export const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
 // Answers to the event's optional extra questions: [{ id, label, value }] (value: string or boolean).
 // Stored inside the encrypted blob, so no DB migration. undefined when the client sent none.
-function cleanExtra(v) {
+export function cleanExtra(v) {
   if (!Array.isArray(v)) return undefined;
   return v
     .slice(0, LIMITS.extra)
@@ -254,9 +257,9 @@ export function validateFields(d) {
   return { ok: true, fields: { name, phone, email: normalizeEmail(email), people, notes, ...(extra ? { extra } : {}) } };
 }
 
-const validEventKey = (k) => typeof k === 'string' && /^[A-Za-z0-9_.:-]{1,120}$/.test(k);
+export const validEventKey = (k) => typeof k === 'string' && /^[A-Za-z0-9_.:-]{1,120}$/.test(k);
 
-async function siteExists(env, slug) {
+export async function siteExists(env, slug) {
   return !!(await env.CONTENT.head(`${slug}/config.json`));
 }
 
@@ -410,6 +413,17 @@ function later(ctx, promise) {
   return safe;
 }
 
+// Answers to limited questions are stored by their clean label (a stray ";45" is dropped).
+function normalizeExtra(extra, rules) {
+  if (!extra || !rules) return extra;
+  return extra.map((e) => (rules.limited.has(e.id) && typeof e.value === 'string' ? { ...e, value: parseOption(e.value).label } : e));
+}
+
+// Answers whose value differs from the previous ones (an old answer to an option that has since
+// been removed from the event must not block an unrelated edit).
+const changedAnswers = (extra, prevExtra) =>
+  (extra || []).filter((e) => (prevExtra || []).find((p) => p.id === e.id)?.value !== e.value);
+
 async function createRegistration(env, request, ctx) {
   const body = await readJsonBody(request);
   if (!body.ok) return json({ error: body.error }, 400);
@@ -438,6 +452,18 @@ async function createRegistration(env, request, ctx) {
   if (!captcha.ok) return json({ error: captcha.error }, captcha.status);
 
   const fields = checked.fields;
+  // Limits and closing date of the event (config.json, never the request): see registration-limits.js.
+  const rules = registrationRules(cfg, d.event);
+  const closed = closedReason(rules);
+  if (closed) return json({ error: 'registration closed', code: closed }, 409);
+  if (hasUnknownOption(fields.extra, rules)) return json({ error: 'invalid option' }, 400);
+  if (fields.extra) fields.extra = normalizeExtra(fields.extra, rules);
+  const chosen = chosenOptions(fields.extra, rules);
+  const needsChoices = !!rules?.groups.length;
+  if (needsChoices) {
+    await ensureChoicesColumn(env);
+    await backfillChoices(env, keys, slug, d.event, rules);
+  }
   const now = Date.now();
   const mac = await emailDigest(keys, fields.email);
   const recent = await db(env)
@@ -460,18 +486,26 @@ async function createRegistration(env, request, ctx) {
   }
   // The visitor is only told "registered" after the row is confirmed: exactly one row written AND read back.
   let saved = false;
+  let full = false;
   try {
+    // The limits are checked inside the INSERT itself (one statement), so two people racing for the
+    // last place cannot both get it: zero rows written means "full".
+    const cap = capacityWhere({ site: slug, eventKey: d.event, people: fields.people, rules, chosen });
+    const cols = 'id, site, event_key, event_label, people, email_hmac, secret_hash, iv, data, created_at, updated_at' + (needsChoices ? ', choices' : '');
+    const vals = [id, slug, d.event, eventLabel, fields.people, mac, await sha256Hex(secret), sealed.iv, sealed.data, now, now];
+    if (needsChoices) vals.push(JSON.stringify(chosen));
+    const marks = vals.map(() => '?').join(',');
     const r = await db(env)
-      .prepare(
-        'INSERT INTO registrations (id, site, event_key, event_label, people, email_hmac, secret_hash, iv, data, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-      )
-      .bind(id, slug, d.event, eventLabel, fields.people, mac, await sha256Hex(secret), sealed.iv, sealed.data, now, now)
+      .prepare(cap.where ? `INSERT INTO registrations (${cols}) SELECT ${marks} WHERE ${cap.where}` : `INSERT INTO registrations (${cols}) VALUES (${marks})`)
+      .bind(...vals, ...cap.binds)
       .run();
     saved = r?.success !== false && Number(r?.meta?.changes) === 1;
+    full = !!cap.where && Number(r?.meta?.changes) === 0;
     if (saved) saved = !!(await db(env).prepare('SELECT id FROM registrations WHERE id = ?').bind(id).first());
   } catch (e) {
     console.error('registration: insert failed:', e?.message);
   }
+  if (full) return json({ error: 'full', code: 'full', availability: await availability(env, keys, slug, d.event, rules) }, 409);
   if (!saved) return json({ error: 'could not save registration' }, 500);
 
   const link = editLink(d.pageUrl, slug, hostnames, id, secret);
@@ -481,6 +515,7 @@ async function createRegistration(env, request, ctx) {
   const sent = await sendRegistrationEmail(env, fields.email, buildEmail(lang, { eventLabel, fields, link, brand }), brand);
   if (!sent.ok) console.error('registration: confirmation email failed:', sent.error);
   later(ctx, notifySubscribers(env, slug, 'new', { eventKey: d.event, eventLabel, fields }));
+  later(ctx, removeWaitlistEntries(env, slug, d.event, mac)); // they got a place: no need to wait any more
   return json({ ok: true, id, emailSent: sent.ok }, 201);
 }
 
@@ -517,7 +552,7 @@ async function getRegistration(env, id, url) {
 async function updateRegistration(env, id, request, ctx) {
   const body = await readJsonBody(request);
   if (!body.ok) return json({ error: body.error }, 400);
-  const { row, res } = await loadWithSecret(env, id, body.data?.k);
+  const { row, res, viaEditor } = await loadWithSecret(env, id, body.data?.k);
   if (res) return res;
   const checked = validateFields(body.data);
   if (!checked.ok) return json({ error: checked.error }, 400);
@@ -525,15 +560,39 @@ async function updateRegistration(env, id, request, ctx) {
   if (!keys) return json({ error: 'registrations not configured' }, 503);
   const prev = await open(keys, row.site, id, row);
   const f = checked.fields;
-  const sealed = await seal(keys, row.site, id, { ...f, extra: f.extra ?? prev?.extra ?? [], lang: prev?.lang || '', pageUrl: prev?.pageUrl || '' });
+  const rules = registrationRules(await loadSiteConfig(env, row.site), row.event_key);
+  if (!viaEditor && hasUnknownOption(changedAnswers(f.extra, prev?.extra), rules)) return json({ error: 'invalid option' }, 400);
+  const extra = normalizeExtra(f.extra ?? prev?.extra ?? [], rules);
+  const sealed = await seal(keys, row.site, id, { ...f, extra, lang: prev?.lang || '', pageUrl: prev?.pageUrl || '' });
   const check = await open(keys, row.site, id, sealed).catch(() => null);
   if (!check || check.email !== f.email) return json({ error: 'could not save registration' }, 500);
+
+  const needsChoices = !!rules?.groups.length;
+  const chosen = chosenOptions(extra, rules);
+  let cap = { where: '', binds: [] };
+  if (needsChoices) {
+    await ensureChoicesColumn(env);
+    await backfillChoices(env, keys, row.site, row.event_key, rules);
+  }
+  // Editors fixing a registration on a visitor's behalf can go over a limit (they know best);
+  // a visitor's edit is checked, but only when it takes more places than before.
+  if (rules && !viaEditor) {
+    const prevChosen = row.choices ? JSON.parse(row.choices) : chosenOptions(prev?.extra, rules);
+    cap = capacityWhere({ site: row.site, eventKey: row.event_key, selfId: id, people: f.people, rules, chosen, prev: { people: row.people, chosen: prevChosen } });
+  }
+  const set = 'people = ?, email_hmac = ?, iv = ?, data = ?, updated_at = ?' + (needsChoices ? ', choices = ?' : '');
+  const vals = [f.people, await emailDigest(keys, f.email), sealed.iv, sealed.data, Date.now()];
+  if (needsChoices) vals.push(JSON.stringify(chosen));
   const r = await db(env)
-    .prepare('UPDATE registrations SET people = ?, email_hmac = ?, iv = ?, data = ?, updated_at = ? WHERE id = ?')
-    .bind(f.people, await emailDigest(keys, f.email), sealed.iv, sealed.data, Date.now(), id)
+    .prepare(`UPDATE registrations SET ${set} WHERE id = ?${cap.where ? ` AND ${cap.where}` : ''}`)
+    .bind(...vals, id, ...cap.binds)
     .run();
   // Saved only if a row really changed (it may have been purged or cancelled meanwhile).
-  if (r?.success === false || Number(r?.meta?.changes) !== 1) return json({ error: 'not found' }, 404);
+  if (r?.success === false || Number(r?.meta?.changes) !== 1) {
+    const exists = cap.where && (await db(env).prepare('SELECT 1 AS x FROM registrations WHERE id = ?').bind(id).first());
+    if (exists) return json({ error: 'full', code: 'full', availability: await availability(env, keys, row.site, row.event_key, rules) }, 409);
+    return json({ error: 'not found' }, 404);
+  }
   later(ctx, notifySubscribers(env, row.site, 'updated', { eventKey: row.event_key, eventLabel: row.event_label, fields: f }));
   return json({ ok: true });
 }
@@ -558,6 +617,9 @@ export async function handleRegister(env, request, segments, url, ctx) {
   if (segments[0] !== 'api' || segments[1] !== 'register' || segments.length > 3) return null;
   const method = request.method.toUpperCase();
   if (segments.length === 2) return method === 'POST' ? createRegistration(env, request, ctx) : null;
+  // Fixed words, never a registration id (those are 32 hex characters).
+  if (segments[2] === 'waitlist') return method === 'POST' ? joinWaitlist(env, request, ctx) : null;
+  if (segments[2] === 'availability') return method === 'GET' ? getAvailability(env, url) : null;
   const id = segments[2];
   if (method === 'GET') return getRegistration(env, id, url);
   if (method === 'PUT') return updateRegistration(env, id, request, ctx);
@@ -629,5 +691,9 @@ export async function purgeRegistrations(env) {
   const days = Number(env.REG_RETENTION_DAYS) > 0 ? Number(env.REG_RETENTION_DAYS) : DEFAULT_RETENTION_DAYS;
   const cutoff = Date.now() - days * 86_400_000;
   const r = await db(env).prepare('DELETE FROM registrations WHERE updated_at < ?').bind(cutoff).run();
-  return { deleted: r?.meta?.changes ?? 0 };
+  const waitlist = await purgeWaitlist(env, cutoff).catch((e) => {
+    console.error('registration: waitlist purge failed:', e?.message);
+    return 0;
+  });
+  return { deleted: r?.meta?.changes ?? 0, waitlist };
 }

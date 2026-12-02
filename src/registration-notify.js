@@ -95,6 +95,7 @@ export async function handleSubscription(env, slug, request) {
 const COPY = {
   new: { subject: 'Nueva inscripción', lead: (n) => `Se ha recibido una nueva inscripción (${n} ${n === 1 ? 'persona' : 'personas'}).` },
   updated: { subject: 'Inscripción modificada', lead: (n) => `Una inscripción ha cambiado (ahora ${n} ${n === 1 ? 'persona' : 'personas'}).` },
+  waitlist: { subject: 'Nueva petición en la lista de espera', lead: (n) => `Alguien se ha apuntado a la lista de espera (${n} ${n === 1 ? 'persona' : 'personas'}).` },
   cancelled: { subject: 'Inscripción cancelada', lead: (n) => `Se ha cancelado una inscripción (${n} ${n === 1 ? 'persona' : 'personas'}).` },
 };
 
@@ -119,7 +120,7 @@ export function buildNotification(kind, { eventLabel, people, totals, editorUrl 
 }
 
 /**
- * Email every current subscriber of `slug`. `kind`: 'new' | 'updated' | 'cancelled'.
+ * Email every current subscriber of `slug`. `kind`: 'new' | 'updated' | 'cancelled' | 'waitlist'.
  * Best effort: throws only on infrastructure errors (callers log and move on).
  */
 export async function notifySubscribers(env, slug, kind, { eventKey, eventLabel, fields }) {
