@@ -471,6 +471,24 @@ describe('GET /sites/:slug/registrations/:id/edit-link (editor edits a registrat
     expect(l).not.toContain('evil.example');
   });
 
+  it('returns the event\'s current extra questions, so the form needs no event page', async () => {
+    const { r2, env, ctx, id, link } = await customDomain('https://www.parroquiademo.org/izotz-pista/');
+    await r2.put('demo/config.json', JSON.stringify({
+      dev: { siteurl: 'https://www.parroquiademo.org' },
+      'event-types': { list: [{ id: 'Camp', defaults: { customFields: [{ id: 'g1', label: 'Grupo', kind: 'choice', options: 'A\n B \n' }] } }] },
+      calendar: { events: { list: [{ id: 'ev1', type: 'camp', customFields: [] }, { id: 'ev2', type: 'camp', customFields: [{ id: 'o1', label: 'Alergias', kind: 'weird' }, { id: 'x', label: '  ' }] }] } },
+    }));
+    const k = (await link()).split('.').pop();
+    const set = (key) => env.REGDB._sqlite.prepare('UPDATE registrations SET event_key = ? WHERE id = ?').run(key, id);
+    const get = async () => (await (await call(env, ctx, 'GET', `/api/register/${id}?k=${k}`)).json()).fields;
+    set('ev1'); // no questions of its own: the group's
+    expect(await get()).toEqual([{ id: 'g1', label: 'Grupo', kind: 'choice', options: ['A', 'B'] }]);
+    set('ev2'); // its own win; unknown kinds are text; blank labels dropped
+    expect(await get()).toEqual([{ id: 'o1', label: 'Alergias', kind: 'text' }]);
+    set('unknown-slug');
+    expect(await get()).toEqual([]);
+  });
+
   it('does not leak other sites\' registrations to this site\'s editor', async () => {
     const { r2, env, ctx, id } = await withEditor();
     await seedSiteMarker(r2, 'other');

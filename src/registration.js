@@ -499,6 +499,27 @@ async function loadWithSecret(env, id, secret) {
   return { res: json({ error: 'not found' }, 404) };
 }
 
+// The extra questions of an event, as the website builds them for the form (web-template
+// calendar-core: the event's own list, else its group's defaults; at most 20; unknown kinds are
+// text). Read from config.json so the edit form does not depend on the page it is opened on.
+// Events without an editor id (e.g. imported from a calendar) have no questions.
+const CUSTOM_KINDS = ['text', 'textarea', 'checkbox', 'choice'];
+function customFieldsFor(cfg, eventKey) {
+  const evt = (cfg?.calendar?.events?.list ?? []).find((e) => e && typeof e === 'object' && e.id && e.id === eventKey);
+  if (!evt) return [];
+  const type = String(evt.type || '').toLowerCase();
+  const defaults = (cfg?.['event-types']?.list ?? []).find((t) => String(t?.id || '').toLowerCase().trim() === type)?.defaults;
+  const own = Array.isArray(evt.customFields) && evt.customFields.length ? evt.customFields : defaults?.customFields;
+  return (Array.isArray(own) ? own : [])
+    .filter((f) => f && typeof f === 'object' && f.id && String(f.label ?? '').trim())
+    .slice(0, 20)
+    .map((f) => {
+      const kind = CUSTOM_KINDS.includes(f.kind) ? f.kind : 'text';
+      const options = kind === 'choice' ? String(f.options ?? '').split('\n').map((o) => o.trim()).filter(Boolean) : undefined;
+      return { id: String(f.id), label: String(f.label).trim(), kind, ...(options ? { options } : {}) };
+    });
+}
+
 async function getRegistration(env, id, url) {
   const { row, res } = await loadWithSecret(env, id, url.searchParams.get('k'));
   if (res) return res;
@@ -511,6 +532,8 @@ async function getRegistration(env, id, url) {
     event: row.event_key,
     eventLabel: row.event_label,
     name: data.name, phone: data.phone, email: data.email, people: data.people, notes: data.notes, extra: data.extra || [],
+    // The event's current questions, so the form shows them wherever the link is opened.
+    fields: customFieldsFor(await loadSiteConfig(env, row.site), row.event_key),
   });
 }
 
