@@ -1,0 +1,232 @@
+// Limits, closing date, availability and waiting list of event registrations.
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import handler from '../../src/worker.js';
+import { resetCapacityCache } from '../../src/registration-capacity.js';
+import { resetWaitlistTableCache } from '../../src/registration-waitlist.js';
+import { resetSubscriberTableCache } from '../../src/registration-notify.js';
+import { MockR2, makeCtx, makeTestEnv, seedEditor } from '../helpers/integration.js';
+
+function makeD1() {
+  const sqlite = new DatabaseSync(':memory:');
+  // Only the original schema: the worker adds the `choices` column and the waiting list itself.
+  sqlite.exec(readFileSync(new URL('../../migrations/0001_registrations.sql', import.meta.url), 'utf8'));
+  const wrap = (sql, args = []) => ({
+    bind: (...a) => wrap(sql, a),
+    first: async () => sqlite.prepare(sql).get(...args) ?? null,
+    all: async () => ({ results: sqlite.prepare(sql).all(...args) }),
+    run: async () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) } }),
+  });
+  return { prepare: (sql) => wrap(sql), _sqlite: sqlite };
+}
+
+const KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
+const BUS = { id: 'bus', kind: 'choice', label: 'Bus', options: 'yes, from stop A\nyes, from stop B;3\nno, by car;2' };
+let counter = 0;
+
+async function setup(event = {}) {
+  resetCapacityCache();
+  resetWaitlistTableCache();
+  resetSubscriberTableCache();
+  const r2 = new MockR2();
+  const env = await makeTestEnv(r2);
+  env.REGDB = makeD1();
+  env.REG_KEY = KEY;
+  env.TURNSTILE_SECRET = 'ts-secret';
+  env.RESEND_API_KEY = 're_test';
+  await r2.put('demo/config.json', JSON.stringify({
+    calendar: { events: { list: [{ id: 'camp', type: 'camp', registration: true, customFields: [BUS], ...event }] } },
+    'event-types': { list: [{ id: 'camp', defaults: {} }] },
+  }), { httpMetadata: { contentType: 'application/json' } });
+  return { r2, env, ctx: makeCtx() };
+}
+
+beforeEach(() => {
+  vi.stubGlobal('fetch', async (url) => {
+    if (String(url).includes('turnstile')) return Response.json({ success: true, action: 'register', hostname: 'demo.parroquia.app' });
+    if (String(url).includes('resend')) return Response.json({ id: 'x' });
+    throw new Error(`unexpected fetch ${url}`);
+  });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+const call = (env, ctx, method, path, body, headers = {}) =>
+  handler.fetch(
+    new Request(`https://api.parroquia.app${path}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json', ...headers } : headers,
+      body: body ? JSON.stringify(body) : undefined,
+    }),
+    env,
+    ctx,
+  );
+
+const reg = (over = {}) => ({
+  site: 'demo', event: 'camp', eventLabel: 'Camp', name: 'Ana', phone: '+34 600 111 222',
+  email: `p${++counter}@example.com`, people: 1, consent: true, turnstile: 'tok', ...over,
+});
+const bus = (value) => [{ id: 'bus', label: 'Bus', value }];
+
+describe('option limits', () => {
+  it('a group limit adds its options together (A + B <= 3)', async () => {
+    const { env, ctx } = await setup();
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 2, extra: bus('yes, from stop A') }))).status).toBe(201);
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 1, extra: bus('yes, from stop B') }))).status).toBe(201);
+    const res = await call(env, ctx, 'POST', '/api/register', reg({ people: 1, extra: bus('yes, from stop A') }));
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.code).toBe('full');
+    expect(body.availability.options.bus['yes, from stop A']).toEqual({ left: 0, full: true });
+    // the other group is independent
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 2, extra: bus('no, by car') }))).status).toBe(201);
+  });
+
+  it('counts people, not registrations: a group of 3 does not fit in the last 2 places', async () => {
+    const { env, ctx } = await setup();
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 1, extra: bus('no, by car') }))).status).toBe(201);
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 2, extra: bus('no, by car') }))).status).toBe(409);
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 1, extra: bus('no, by car') }))).status).toBe(201);
+  });
+
+  it('rejects an answer that is not one of the options, and ignores a stray ;limit', async () => {
+    const { env, ctx } = await setup();
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ extra: bus('teleport') }))).status).toBe(400);
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ extra: bus('no, by car;2') }))).status).toBe(201);
+    const av = await (await call(env, ctx, 'GET', '/api/register/availability?site=demo&event=camp')).json();
+    expect(av.options.bus['no, by car'].left).toBe(1);
+  });
+
+  it('the overall maximum of people applies to every registration', async () => {
+    const { env, ctx } = await setup({ registrationMax: 4, customFields: [] });
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 3 }))).status).toBe(201);
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 2 }))).status).toBe(409);
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 1 }))).status).toBe(201);
+    const av = await (await call(env, ctx, 'GET', '/api/register/availability?site=demo&event=camp')).json();
+    expect(av).toMatchObject({ max: 4, taken: 4, left: 0, closed: null });
+  });
+
+  it('rows created before the limits existed are counted too', async () => {
+    const { env, ctx } = await setup({ customFields: [] }); // no limited question yet
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 3, extra: bus('yes, from stop A') }))).status).toBe(201);
+    // the organizer adds the limited question afterwards
+    await env.CONTENT.put('demo/config.json', JSON.stringify({
+      calendar: { events: { list: [{ id: 'camp', type: 'camp', registration: true, customFields: [BUS] }] } },
+    }));
+    const res = await call(env, ctx, 'POST', '/api/register', reg({ people: 1, extra: bus('yes, from stop B') }));
+    expect(res.status).toBe(409); // A + B already at 3
+  });
+});
+
+describe('closing', () => {
+  it('max 0 closes the form', async () => {
+    const { env, ctx } = await setup({ registrationMax: 0 });
+    const res = await call(env, ctx, 'POST', '/api/register', reg());
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe('closed');
+  });
+  it('a past end date closes the form; a future one does not', async () => {
+    const past = await setup({ registrationEnd: '2020-01-01' });
+    const res = await call(past.env, past.ctx, 'POST', '/api/register', reg());
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe('ended');
+    const future = await setup({ registrationEnd: '2999-01-01' });
+    expect((await call(future.env, future.ctx, 'POST', '/api/register', reg())).status).toBe(201);
+  });
+  it('an event that is not in the config is never limited', async () => {
+    const { env, ctx } = await setup({ registrationMax: 0 });
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ event: 'imported-slug' }))).status).toBe(201);
+  });
+});
+
+describe('editing a registration', () => {
+  async function created(r2, env, ctx, over) {
+    const res = await call(env, ctx, 'POST', '/api/register', reg(over));
+    const { id } = await res.json();
+    // the visitor's secret is only in the email: use an editor-issued token instead
+    const { token } = await seedEditor(r2, env, 'ed@example.com', 'demo');
+    const link = await (await call(env, ctx, 'GET', `/sites/demo/registrations/${id}/edit-link`, null, { Authorization: `Bearer ${token}` })).json();
+    return { id, k: new URL(link.link).searchParams.get('edit').split('.')[1], token };
+  }
+
+  it('an editor can go over a limit; the stored option follows', async () => {
+    const { r2, env, ctx } = await setup();
+    await call(env, ctx, 'POST', '/api/register', reg({ people: 2, extra: bus('no, by car') })); // car full
+    const { id, k } = await created(r2, env, ctx, { people: 1, extra: bus('yes, from stop A') });
+    const put = await call(env, ctx, 'PUT', `/api/register/${id}`, { k, name: 'Ana', phone: '+34 600 111 222', email: 'a@example.com', people: 1, extra: bus('no, by car') });
+    expect(put.status).toBe(200); // k is an editor token (viaEditor): allowed
+    const av = await (await call(env, ctx, 'GET', '/api/register/availability?site=demo&event=camp')).json();
+    expect(av.options.bus['no, by car'].left).toBe(0);
+    expect(av.options.bus['yes, from stop A'].left).toBe(3);
+  });
+});
+
+describe('a visitor editing their own registration', () => {
+  it('is blocked when it takes more places than are free, allowed when it takes no more', async () => {
+    const { env, ctx } = await setup();
+    const mails = [];
+    vi.stubGlobal('fetch', async (url, init) => {
+      if (String(url).includes('turnstile')) return Response.json({ success: true, action: 'register', hostname: 'demo.parroquia.app' });
+      if (String(url).includes('resend')) { mails.push(JSON.parse(init.body)); return Response.json({ id: 'x' }); }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    const mine = await (await call(env, ctx, 'POST', '/api/register', reg({ email: 'me@example.com', people: 1, extra: bus('no, by car') }))).json();
+    await call(env, ctx, 'POST', '/api/register', reg({ people: 1, extra: bus('no, by car') })); // car: 2 of 2 taken
+    const [, , secret] = mails.find((m) => m.to === 'me@example.com').text.match(/edit=([0-9a-f]{32})\.([0-9a-f]{64})/);
+    const put = (people, name = 'Ana') =>
+      call(env, ctx, 'PUT', `/api/register/${mine.id}`, { k: secret, name, phone: '+34 600 111 222', email: 'me@example.com', people, extra: bus('no, by car') });
+    expect((await put(2)).status).toBe(409); // one more person than there is room for
+    expect((await put(1, 'Ana María')).status).toBe(200); // same head count: allowed even though the option is full
+    expect((await call(env, ctx, 'DELETE', `/api/register/${mine.id}?k=${secret}`)).status).toBe(200); // cancelling frees the place
+    const av = await (await call(env, ctx, 'GET', '/api/register/availability?site=demo&event=camp')).json();
+    expect(av.options.bus['no, by car'].left).toBe(1);
+  });
+});
+
+describe('waiting list', () => {
+  const join = (over = {}) => ({ site: 'demo', event: 'camp', eventLabel: 'Camp', name: 'Luis', email: 'luis@example.com', people: 2, extra: bus('yes, from stop A'), consent: true, turnstile: 'tok', ...over });
+
+  it('joins, de-duplicates by email, and the organizers read it (no email is sent to the person)', async () => {
+    const { r2, env, ctx } = await setup();
+    const sent = [];
+    vi.stubGlobal('fetch', async (url, init) => {
+      if (String(url).includes('turnstile')) return Response.json({ success: true, action: 'register', hostname: 'demo.parroquia.app' });
+      if (String(url).includes('resend')) { sent.push(JSON.parse(init.body)); return Response.json({ id: 'x' }); }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join())).status).toBe(201);
+    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join({ people: 3 }))).status).toBe(201); // same person again
+    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join({ email: 'otra@example.com', name: 'Otra' }))).status).toBe(201);
+    await ctx.flush();
+    expect(sent.filter((m) => String(m.to).includes('luis'))).toHaveLength(0);
+
+    const { token } = await seedEditor(r2, env, 'ed@example.com', 'demo');
+    const list = await (await call(env, ctx, 'GET', '/sites/demo/registrations/waitlist', null, { Authorization: `Bearer ${token}` })).json();
+    expect(list.total).toBe(2);
+    expect(list.waitlist[0]).toMatchObject({ name: 'Luis', email: 'luis@example.com', people: 3 });
+    expect(list.waitlist[0].extra[0].value).toBe('yes, from stop A');
+
+    const del = await call(env, ctx, 'DELETE', `/sites/demo/registrations/waitlist/${list.waitlist[0].id}`, null, { Authorization: `Bearer ${token}` });
+    expect(del.status).toBe(200);
+    const after = await (await call(env, ctx, 'GET', '/sites/demo/registrations/waitlist', null, { Authorization: `Bearer ${token}` })).json();
+    expect(after.total).toBe(1);
+  });
+
+  it('needs the editor login to read, and Turnstile + consent to join', async () => {
+    const { env, ctx } = await setup();
+    expect((await call(env, ctx, 'GET', '/sites/demo/registrations/waitlist')).status).toBe(401);
+    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join({ consent: false }))).status).toBe(400);
+    vi.stubGlobal('fetch', async () => Response.json({ success: false }));
+    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join())).status).toBe(403);
+  });
+
+  it('someone who then gets a place is dropped from the list', async () => {
+    const { r2, env, ctx } = await setup();
+    await call(env, ctx, 'POST', '/api/register/waitlist', join({ email: 'luis@example.com' }));
+    await call(env, ctx, 'POST', '/api/register', reg({ email: 'luis@example.com', extra: bus('no, by car') }));
+    await ctx.flush();
+    const { token } = await seedEditor(r2, env, 'ed@example.com', 'demo');
+    const list = await (await call(env, ctx, 'GET', '/sites/demo/registrations/waitlist', null, { Authorization: `Bearer ${token}` })).json();
+    expect(list.total).toBe(0);
+  });
+});
