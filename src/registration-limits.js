@@ -139,7 +139,7 @@ export function hasUnknownOption(extra, rules) {
 }
 
 const sumSql = (cond) =>
-  `(SELECT COALESCE(SUM(people), 0) FROM registrations WHERE site = ? AND event_key = ? AND id <> ?${cond ? ` AND ${cond}` : ''})`;
+  `(SELECT COALESCE(SUM(people), 0) FROM registrations WHERE site = ? AND event_key = ? AND id <> ? AND waitlist = 0${cond ? ` AND ${cond}` : ''})`;
 const inGroup = (labels) => `json_extract(choices, ?) IN (${labels.map(() => '?').join(',')})`;
 const pathOf = (field) => `$."${field}"`;
 

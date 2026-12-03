@@ -1,33 +1,39 @@
 /**
  * Capacity of an event's registrations (DB side of registration-limits.js).
  *
- * The chosen option of every limited "choice" question is kept in the plaintext column
+ *   GET /api/register/availability?site=&event=   what is left (public, counts only)
+ *
+ * People on the waiting list (`registrations.waitlist = 1`, a normal registration with a flag) never
+ * count. The chosen option of every limited "choice" question is kept in the plaintext column
  * `registrations.choices` ({ [questionId]: option label }), next to `people`: that is what lets a
  * single INSERT/UPDATE check a limit atomically and the public availability endpoint count
  * without decrypting anything. Option labels are not personal data (the personal blob stays
- * encrypted). The column is added on first use (also in migrations/0003_registration_limits.sql),
- * and rows created before it existed are filled in lazily (backfillChoices).
+ * encrypted). Both columns are added on first use (also in migrations/0003_registration_limits.sql),
+ * and rows created before `choices` existed are filled in lazily (backfillChoices).
  */
-import { db, open } from './registration.js';
-import { chosenOptions, closedReason, inGroup, pathOf, sumSql } from './registration-limits.js';
+import { validateSlug } from './index.js';
+import { db, open, siteKeys, loadSiteConfig, validEventKey } from './registration.js';
+import { registrationRules, chosenOptions, closedReason, inGroup, pathOf, sumSql } from './registration-limits.js';
 
-let columnReady = null;
-// `ALTER TABLE ... ADD COLUMN choices`, once per isolate and only if it is missing.
-export function ensureChoicesColumn(env) {
-  if (!columnReady) {
-    columnReady = (async () => {
-      const has = await db(env).prepare("SELECT COUNT(*) AS n FROM pragma_table_info('registrations') WHERE name = 'choices'").first();
-      if (!has?.n) await db(env).prepare('ALTER TABLE registrations ADD COLUMN choices TEXT').run();
-    })().catch((e) => {
-      columnReady = null;
-      throw e;
-    });
+const ready = new WeakMap();
+// Adds `choices` and `waitlist` to `registrations` once per database binding (and only if missing).
+export function ensureSchema(env) {
+  const d = db(env);
+  if (!ready.has(d)) {
+    ready.set(
+      d,
+      (async () => {
+        const cols = await d.prepare("SELECT name FROM pragma_table_info('registrations')").all();
+        const have = new Set((cols.results || []).map((c) => c.name));
+        if (!have.has('choices')) await d.prepare('ALTER TABLE registrations ADD COLUMN choices TEXT').run();
+        if (!have.has('waitlist')) await d.prepare('ALTER TABLE registrations ADD COLUMN waitlist INTEGER NOT NULL DEFAULT 0').run();
+      })().catch((e) => {
+        ready.delete(d);
+        throw e;
+      }),
+    );
   }
-  return columnReady;
-}
-// Tests build a fresh database per test.
-export function resetCapacityCache() {
-  columnReady = null;
+  return ready.get(d);
 }
 
 // Rows without `choices` (made before the column existed, or while the event had no limits):
@@ -58,10 +64,8 @@ const sum = async (env, slug, eventKey, cond, binds) =>
  */
 export async function availability(env, keys, slug, eventKey, rules, now = Date.now()) {
   if (!rules) return { closed: null, max: null, taken: 0, left: null, options: {} };
-  if (rules.groups.length) {
-    await ensureChoicesColumn(env);
-    await backfillChoices(env, keys, slug, eventKey, rules);
-  }
+  await ensureSchema(env);
+  if (rules.groups.length) await backfillChoices(env, keys, slug, eventKey, rules);
   const taken = await sum(env, slug, eventKey, '', []);
   const left = rules.max == null ? null : Math.max(0, rules.max - taken);
   const options = {};
@@ -73,4 +77,19 @@ export async function availability(env, keys, slug, eventKey, rules, now = Date.
     for (const label of g.labels) options[g.field][label] = { left: l, full: l <= 0 };
   }
   return { closed: closedReason(rules, now), max: rules.max, taken, left, options };
+}
+
+const json = (obj, status = 200) => Response.json(obj, { status, headers: { 'Cache-Control': 'no-store' } });
+
+// GET /api/register/availability?site=<slug>&event=<key>  (public: counts only, no personal data)
+export async function getAvailability(env, url) {
+  const slug = url.searchParams.get('site');
+  const event = url.searchParams.get('event');
+  if (!validateSlug(slug)) return json({ error: 'invalid site' }, 400);
+  if (!validEventKey(event)) return json({ error: 'invalid event' }, 400);
+  if (!db(env)) return json({ error: 'registrations not configured' }, 503);
+  const keys = await siteKeys(env, slug);
+  if (!keys) return json({ error: 'registrations not configured' }, 503);
+  const rules = registrationRules(await loadSiteConfig(env, slug), event);
+  return json({ ok: true, ...(await availability(env, keys, slug, event, rules)) });
 }

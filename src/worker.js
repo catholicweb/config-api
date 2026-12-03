@@ -6,7 +6,6 @@ import { handleMcp, corsPreflight } from './mcp.js';
 import * as oauth from './mcp-oauth.js';
 import { handleRegister, listRegistrations, registrationEditLink, purgeRegistrations } from './registration.js';
 import { handleSubscription } from './registration-notify.js';
-import { listWaitlist, deleteWaitlistEntry } from './registration-waitlist.js';
 import { guardRequest } from './guards.js';
 import { runStatsReport, runStatsMaintenance } from './site-stats.js';
 
@@ -39,9 +38,8 @@ export default {
       const isRegister = p === '/api/register' || p.startsWith('/api/register/');
       const isRegList = m === 'GET' && /^\/sites\/[^/]+\/registrations\/?$/.test(p);
       const isRegSub = ['GET', 'PUT', 'DELETE'].includes(m) && /^\/sites\/[^/]+\/registrations\/subscription\/?$/.test(p);
-      const isRegWait = ['GET', 'DELETE'].includes(m) && /^\/sites\/[^/]+\/registrations\/waitlist(\/[^/]+)?\/?$/.test(p);
       const isRegLink = m === 'GET' && /^\/sites\/[^/]+\/registrations\/[^/]+\/edit-link\/?$/.test(p);
-      if (isRegister || isRegList || isRegSub || isRegLink || isRegWait) {
+      if (isRegister || isRegList || isRegSub || isRegLink) {
         try {
           const segments = decodeSegments(p);
           if (isRegister) {
@@ -52,12 +50,6 @@ export default {
             if (!validateSlug(slug)) return new Response('Invalid slug', { status: 400 });
             const auth = await authorizeAdminOrEditor(env, slug, request);
             if (!auth.ok) return Response.json({ error: auth.error }, { status: auth.status });
-            if (isRegWait) {
-              // GET .../waitlist lists, DELETE .../waitlist/:id removes one entry.
-              if (m === 'GET' && segments.length === 4) return await listWaitlist(env, slug, url);
-              if (m === 'DELETE' && segments.length === 5) return await deleteWaitlistEntry(env, slug, segments[4]);
-              return Response.json({ error: 'method not allowed' }, { status: 405 });
-            }
             if (isRegLink) return await registrationEditLink(env, slug, segments[3]);
             return await (isRegSub ? handleSubscription(env, slug, request) : listRegistrations(env, slug, url));
           }

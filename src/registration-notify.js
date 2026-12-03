@@ -24,6 +24,7 @@
  */
 import { readAuthState, bearerToken, sha256Hex, normalizeEmail } from './index.js';
 import { siteKeys, seal, open, emailDigest, esc, sendRegistrationEmail, db } from './registration.js';
+import { ensureSchema } from './registration-capacity.js';
 
 const MAX_SUBSCRIBERS = 25;
 const json = (obj, status = 200) => Response.json(obj, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -95,7 +96,7 @@ export async function handleSubscription(env, slug, request) {
 const COPY = {
   new: { subject: 'Nueva inscripción', lead: (n) => `Se ha recibido una nueva inscripción (${n} ${n === 1 ? 'persona' : 'personas'}).` },
   updated: { subject: 'Inscripción modificada', lead: (n) => `Una inscripción ha cambiado (ahora ${n} ${n === 1 ? 'persona' : 'personas'}).` },
-  waitlist: { subject: 'Nueva petición en la lista de espera', lead: (n) => `Alguien se ha apuntado a la lista de espera (${n} ${n === 1 ? 'persona' : 'personas'}).` },
+  waitlist: { subject: 'Nueva inscripción en lista de espera', lead: (n) => `Alguien se ha apuntado a la lista de espera (${n} ${n === 1 ? 'persona' : 'personas'}); no ocupa plaza hasta que la confirmes.` },
   cancelled: { subject: 'Inscripción cancelada', lead: (n) => `Se ha cancelado una inscripción (${n} ${n === 1 ? 'persona' : 'personas'}).` },
 };
 
@@ -136,8 +137,9 @@ export async function notifySubscribers(env, slug, kind, { eventKey, eventLabel,
     .all();
   if (!results?.length) return { sent: 0 };
 
+  await ensureSchema(env);
   const t = await db(env)
-    .prepare('SELECT COUNT(*) AS n, COALESCE(SUM(people), 0) AS p FROM registrations WHERE site = ? AND event_key = ?')
+    .prepare('SELECT COUNT(*) AS n, COALESCE(SUM(people), 0) AS p FROM registrations WHERE site = ? AND event_key = ? AND waitlist = 0')
     .bind(slug, eventKey)
     .first();
   const editorUrl = new URL(env.MAGIC_LINK_BASE || 'https://editor.parroquia.app/magic').origin + '/';
