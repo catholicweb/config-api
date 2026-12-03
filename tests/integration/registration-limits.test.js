@@ -3,8 +3,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import handler from '../../src/worker.js';
-import { resetCapacityCache } from '../../src/registration-capacity.js';
-import { resetWaitlistTableCache } from '../../src/registration-waitlist.js';
 import { resetSubscriberTableCache } from '../../src/registration-notify.js';
 import { MockR2, makeCtx, makeTestEnv, seedEditor } from '../helpers/integration.js';
 
@@ -26,8 +24,6 @@ const BUS = { id: 'bus', kind: 'choice', label: 'Bus', options: 'yes, from stop 
 let counter = 0;
 
 async function setup(event = {}) {
-  resetCapacityCache();
-  resetWaitlistTableCache();
   resetSubscriberTableCache();
   const r2 = new MockR2();
   const env = await makeTestEnv(r2);
@@ -183,50 +179,60 @@ describe('a visitor editing their own registration', () => {
   });
 });
 
-describe('waiting list', () => {
-  const join = (over = {}) => ({ site: 'demo', event: 'camp', eventLabel: 'Camp', name: 'Luis', email: 'luis@example.com', people: 2, extra: bus('yes, from stop A'), consent: true, turnstile: 'tok', ...over });
-
-  it('joins, de-duplicates by email, and the organizers read it (no email is sent to the person)', async () => {
-    const { r2, env, ctx } = await setup();
+describe('waiting list (a registration with a flag)', () => {
+  async function mails() {
     const sent = [];
     vi.stubGlobal('fetch', async (url, init) => {
       if (String(url).includes('turnstile')) return Response.json({ success: true, action: 'register', hostname: 'demo.parroquia.app' });
       if (String(url).includes('resend')) { sent.push(JSON.parse(init.body)); return Response.json({ id: 'x' }); }
       throw new Error(`unexpected fetch ${url}`);
     });
-    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join())).status).toBe(201);
-    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join({ people: 3 }))).status).toBe(201); // same person again
-    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join({ email: 'otra@example.com', name: 'Otra' }))).status).toBe(201);
-    await ctx.flush();
-    expect(sent.filter((m) => String(m.to).includes('luis'))).toHaveLength(0);
+    return sent;
+  }
+  const avail = async (env, ctx) => (await call(env, ctx, 'GET', '/api/register/availability?site=demo&event=camp')).json();
+  const list = async (env, ctx, token) =>
+    (await call(env, ctx, 'GET', '/sites/demo/registrations', null, { Authorization: `Bearer ${token}` })).json();
 
-    const { token } = await seedEditor(r2, env, 'ed@example.com', 'demo');
-    const list = await (await call(env, ctx, 'GET', '/sites/demo/registrations/waitlist', null, { Authorization: `Bearer ${token}` })).json();
-    expect(list.total).toBe(2);
-    expect(list.waitlist[0]).toMatchObject({ name: 'Luis', email: 'luis@example.com', people: 3 });
-    expect(list.waitlist[0].extra[0].value).toBe('yes, from stop A');
-
-    const del = await call(env, ctx, 'DELETE', `/sites/demo/registrations/waitlist/${list.waitlist[0].id}`, null, { Authorization: `Bearer ${token}` });
-    expect(del.status).toBe(200);
-    const after = await (await call(env, ctx, 'GET', '/sites/demo/registrations/waitlist', null, { Authorization: `Bearer ${token}` })).json();
-    expect(after.total).toBe(1);
-  });
-
-  it('needs the editor login to read, and Turnstile + consent to join', async () => {
-    const { env, ctx } = await setup();
-    expect((await call(env, ctx, 'GET', '/sites/demo/registrations/waitlist')).status).toBe(401);
-    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join({ consent: false }))).status).toBe(400);
-    vi.stubGlobal('fetch', async () => Response.json({ success: false }));
-    expect((await call(env, ctx, 'POST', '/api/register/waitlist', join())).status).toBe(403);
-  });
-
-  it('someone who then gets a place is dropped from the list', async () => {
+  it('takes no place, bypasses the limits and is not counted anywhere', async () => {
     const { r2, env, ctx } = await setup();
-    await call(env, ctx, 'POST', '/api/register/waitlist', join({ email: 'luis@example.com' }));
-    await call(env, ctx, 'POST', '/api/register', reg({ email: 'luis@example.com', extra: bus('no, by car') }));
-    await ctx.flush();
+    await call(env, ctx, 'POST', '/api/register', reg({ people: 2, extra: bus('no, by car') })); // car full
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ people: 1, extra: bus('no, by car') }))).status).toBe(409);
+    const res = await call(env, ctx, 'POST', '/api/register', reg({ people: 1, extra: bus('no, by car'), waitlist: true }));
+    expect(res.status).toBe(201);
+    expect((await avail(env, ctx)).options.bus['no, by car'].left).toBe(0); // still 2 of 2, not 3
     const { token } = await seedEditor(r2, env, 'ed@example.com', 'demo');
-    const list = await (await call(env, ctx, 'GET', '/sites/demo/registrations/waitlist', null, { Authorization: `Bearer ${token}` })).json();
-    expect(list.total).toBe(0);
+    const out = await list(env, ctx, token);
+    expect(out).toMatchObject({ total: 2, waitlisted: 1, people: 2 });
+    expect(out.registrations.map((r) => r.waitlist)).toEqual([false, true]);
+  });
+
+  it('the visitor is told the place is not reserved', async () => {
+    const { env, ctx } = await setup();
+    const sent = await mails();
+    await call(env, ctx, 'POST', '/api/register', reg({ email: 'luis@example.com', waitlist: true }));
+    const m = sent.find((x) => x.to === 'luis@example.com');
+    expect(m.subject).toMatch(/Lista de espera|Waiting list/);
+    expect(m.text).toMatch(/NO EST\u00c1 RESERVADA|NOT RESERVED/);
+  });
+
+  it('only an editor can take someone off the list; then the place counts', async () => {
+    const { r2, env, ctx } = await setup();
+    const sent = await mails();
+    const mine = await (await call(env, ctx, 'POST', '/api/register', reg({ email: 'luis@example.com', people: 2, extra: bus('no, by car'), waitlist: true }))).json();
+    const [, , secret] = sent.find((x) => x.to === 'luis@example.com').text.match(/edit=([0-9a-f]{32})\.([0-9a-f]{64})/);
+    const body = (over) => ({ name: 'Luis', phone: '+34 600 111 222', email: 'luis@example.com', people: 2, extra: bus('no, by car'), ...over });
+    // the visitor's own link can edit but cannot unflag
+    expect((await call(env, ctx, 'PUT', `/api/register/${mine.id}`, { k: secret, ...body({ people: 1 }), waitlist: false })).status).toBe(200);
+    const got = await (await call(env, ctx, 'GET', `/api/register/${mine.id}?k=${secret}`)).json();
+    expect(got).toMatchObject({ waitlist: true, editor: false, people: 1 });
+    expect((await avail(env, ctx)).options.bus['no, by car'].left).toBe(2);
+    // the editor's edit link can
+    const { token } = await seedEditor(r2, env, 'ed@example.com', 'demo');
+    const link = await (await call(env, ctx, 'GET', `/sites/demo/registrations/${mine.id}/edit-link`, null, { Authorization: `Bearer ${token}` })).json();
+    const k = new URL(link.link).searchParams.get('edit').split('.')[1];
+    expect(await (await call(env, ctx, 'GET', `/api/register/${mine.id}?k=${k}`)).json()).toMatchObject({ waitlist: true, editor: true });
+    expect((await call(env, ctx, 'PUT', `/api/register/${mine.id}`, { k, ...body({ people: 1 }), waitlist: false })).status).toBe(200);
+    expect((await avail(env, ctx)).options.bus['no, by car'].left).toBe(1);
+    expect((await list(env, ctx, token)).waitlisted).toBe(0);
   });
 });
