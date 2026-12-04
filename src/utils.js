@@ -1,44 +1,130 @@
 // COPIED from docs/.vitepress/utils.js — keep in sync with the original in web-template.
+const WEEKDAY_CODES = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+
+// Keys produced by the `&index` append (see accessMultikey) end in "#<n>".
+// Renderers call stripIndex() to get the text to show.
+const INDEX_SUFFIX = /#\d+$/;
+export const stripIndex = (key) => String(key ?? "").replace(INDEX_SUFFIX, "");
+
+// Order keys by their text first, then by the number of their "#<n>" suffix (numerically,
+// so #2 comes before #10).
+const suffixNumber = (key) => Number(/#(\d+)$/.exec(key)?.[1] ?? 0);
+const byKeyText = (a, b) => stripIndex(a).localeCompare(stripIndex(b)) || suffixNumber(a) - suffixNumber(b);
+
+// A level without its `&` appends: "times&index" -> "times".
+const withoutAppends = (field) =>
+  String(field)
+    .split("+")
+    .map((group) => group.split("&")[0])
+    .join("+");
+
+// Position of a weekday key ("SA", "MO,TU,WE,TH,FR") in the week; -1 for any other key.
+const weekdayRank = (key) => WEEKDAY_CODES.indexOf(stripIndex(key).split(",")[0]);
+
+// What the last grouping level keeps of an event: `link` (when it has its own page), its
+// `dates` and its `byweek` (weeks of the month it is limited to). Empty values are left out.
+function stubOf(event) {
+  const stub = {};
+  if (event.link) stub.link = event.link;
+  const dates = toArray(event.dates);
+  if (dates.length) stub.dates = dates;
+  const weeks = toArray(event.byweek);
+  if (weeks.length) stub.byweek = weeks;
+  return stub;
+}
+
 export function groupEvents(events, fields = []) {
   if (fields.length === 0) return events;
   const field = fields[0];
-  const grouped = events.reduce((acc, event) => {
-    const key_array = accessMultikey(event, field);
+  const base = withoutAppends(field);
+  const grouped = events.reduce((acc, event, i) => {
+    const key_array = accessMultikey(event, field, i);
     for (const key of key_array) {
       if (!acc[key]) acc[key] = [];
-      if (fields.length > 1 || field == "all") acc[key].push(event);
+      if (fields.length > 1 || base == "all") acc[key].push(event);
+      // Last level: keep only a small stub per event (see stubOf), so renderers (Calendar.vue)
+      // can link the line and tell when it happens without duplicating whole events.
+      else acc[key].push(stubOf(event));
     }
     return acc;
   }, {});
 
-  if (field == "times") {
-    return Object.keys(grouped)
-      .sort((a, b) => a.localeCompare(b))
-      .reduce((acc, key) => {
-        acc[key] = groupEvents(grouped[key], fields.slice(1));
-        return acc;
-      }, {});
+  const keys = Object.keys(grouped);
+  if (base == "times") {
+    keys.sort(byKeyText);
+  } else if (keys.some((key) => weekdayRank(key) >= 0)) {
+    // Weekday keys (recurring events) go first, in week order. Any other key
+    // (e.g. ISO dates, already chronological) keeps its relative order after them.
+    const rank = (key) => (weekdayRank(key) >= 0 ? weekdayRank(key) : WEEKDAY_CODES.length);
+    keys.sort((a, b) => rank(a) - rank(b));
   }
 
-  Object.keys(grouped).forEach((key) => {
-    grouped[key] = groupEvents(grouped[key], fields.slice(1));
-  });
-  return grouped;
+  return keys.reduce((acc, key) => {
+    acc[key] = groupEvents(grouped[key], fields.slice(1));
+    return acc;
+  }, {});
 }
 
-// Stablish a new world order
-export function assembleOrder(section) {
+// Syntax of one level (see accessMultikey), loosest to tightest:
+//   a+b    one key per value of a and of b: the event shows up under each of them
+//   a&b    append: the keys of a, each followed by the value(s) of b. Nothing is multiplied
+//          (several values of b are joined with ", "). `&index` appends "#<n>" instead, the
+//          event's position in the group being split, so events that share all their data
+//          stay apart. Calendar.vue hides that suffix (stripIndex).
+//   a/b    fallback: b only when a has no value
+//   a-b    the values of a, minus those of b
+//
+// Default `ordering` for calendar sections, meant to fit most event data. Each
+// entry is one level of the nested tables Calendar.vue renders:
+//   eventTypeTitle   one table per event type (the event's title when it has no type)
+//   byday/dates      rows: weekday for recurring events, else each date
+//   skip             no column level (a single headerless column)
+//   times&index      lines: the time of day (`&index` keeps events that share it from merging)
+//   title-eventTypeTitle+byweek+locations+notes
+//                    extra info: the title (only when it adds something to the
+//                    type title), week of the month, place and notes
+export const DEFAULT_ORDERING = ["eventTypeTitle", "byday/dates", "skip", "times&index", "title-eventTypeTitle+byweek+locations+notes"];
 
-  const newWorlOrder = section?.ordering?.split(',')
-  if (newWorlOrder && newWorlOrder.length == 5) return newWorlOrder
-  
+// Ordering for sections that list only masses: one table per weekday group
+// (Mon-Fri / Sat / Sun), then the times, then the places, with the week of the
+// month and the notes as extra info ("Laborable/Festivo > Horas > Lugares > Notas").
+export const MASS_ORDERING = ["weekday", "times", "skip", "locations", "byday-weekday+byweek+notes"];
+
+// Filter terms that keep only masses: the bare word (the editor's "Solo misas"
+// option) or the `type` of the mass event type (lowercased, like the filter).
+const MASS_TERMS = new Set(["mass", '"type":"mass"']);
+
+// True when the filter keeps only masses: every alternative (`|`) has a positive
+// mass term (so "mass" and "mass&!byday:empty" do, "!mass" and "funeral" do not).
+// Same syntax as applyComplexFilter.
+export function isMassFilter(filter) {
+  if (typeof filter !== "string" || !filter.trim()) return false;
+  return filter
+    .toLowerCase()
+    .split("|")
+    .every((orPart) => orPart.split("&").some((term) => MASS_TERMS.has(term.trim())));
+}
+
+// Levels of a calendar section's tables. First match wins:
+//   1. `ordering`: a 5-level string saved by the editor (legacy data: the editor
+//      no longer lets the user edit it, but sites may still have one)
+//   2. `order`: the older array form
+//   3. nothing saved: chosen from the section's `filter` (masses only -> MASS_ORDERING)
+//   4. DEFAULT_ORDERING
+// Always returns a new array, so callers can't mutate the defaults.
+export function assembleOrder(section) {
+  const custom = section?.ordering?.split(",").map((field) => field.trim());
+  if (custom && custom.length == 5) return custom;
+
   // Backward compatibility: legacy `order` array
-  if (Array.isArray(section.order) && section.order.length) {
+  if (Array.isArray(section?.order) && section.order.length) {
     return section.order;
   }
 
+  if (isMassFilter(section?.filter)) return [...MASS_ORDERING];
+
   // Default fallback
-  return ["title", "dates", "skip", "times", "locations"];
+  return [...DEFAULT_ORDERING];
 }
 
 export function toArray(value) {
@@ -50,46 +136,119 @@ export function toArray(value) {
   return [];
 }
 
-export function accessMultikey(obj, multikey) {
+// The values of one field of the event (`weekday` and `byday` are derived from `byday`).
+function fieldValues(obj, key) {
+  if (key == "weekday") return weekday(obj.byday);
+  if (key == "byday") return formatWeekdays(obj.byday);
+  return toArray(obj[key]);
+}
+
+// One `/` fallback chain with its `-` subtractions: the values of the first fallback that
+// has any, minus the values (or the literal text) of each subtracted key.
+function resolveGroup(obj, group) {
+  for (const fallback of group.split("/")) {
+    const [mainKey, ...keysToSubtract] = fallback.split("-");
+    let value = fieldValues(obj, mainKey);
+
+    if (value.length > 0) {
+      // If there are subtraction keys, filter the current values
+      for (const subKey of keysToSubtract) {
+        let subtractValues = fieldValues(obj, subKey);
+        if (!subtractValues.length) subtractValues = [subKey];
+        value = value.filter((val) => !subtractValues.includes(val));
+      }
+      return value; // Found a valid fallback, stop looking in this group
+    }
+  }
+  return [];
+}
+
+// Keys of one level of an event. Precedence, loosest to tightest: `+`, `&`, `/`, `-`.
+//   a+b   additive: the keys of a and the keys of b (the event lands in each)
+//   a&b   append: every key of a followed by b. `&index` appends "#<index + 1>" (`index` is the
+//         0-based position of the event in the list being grouped); any other b appends its
+//         values joined with ", " after a space. An empty b appends nothing.
+export function accessMultikey(obj, multikey, index = 0) {
   let result = [];
 
   // 1. Split by '+' to get additive groups
-  const groups = multikey.split("+");
+  for (const group of multikey.split("+")) {
+    // 2. Split by '&': the first part gives the keys, the others are appended to each of them
+    const [head, ...appends] = group.split("&");
+    let keys = resolveGroup(obj, head);
 
-  for (const group of groups) {
-    // 2. Split by '/' for fallbacks
-    const fallbacks = group.split("/");
-
-    for (const fallback of fallbacks) {
-      // 3. Split by '-' for subtractions within this fallback
-      const [mainKey, ...keysToSubtract] = fallback.split("-");
-
-      let value = toArray(obj[mainKey]);
-      if (mainKey == "weekday") value = weekday(obj.byday);
-      if (mainKey == "byday") value = formatWeekdays(obj.byday);
-
-      if (value.length > 0) {
-        // If there are subtraction keys, filter the current values
-        for (const subKey of keysToSubtract) {
-          let subtractValues = toArray(obj[subKey]);
-          if (subKey == "weekday") subtractValues = weekday(obj.byday);
-          if (subKey == "byday") subtractValues = formatWeekdays(obj.byday);
-          if (!subtractValues.length) subtractValues = [subKey];
-          value = value.filter((val) => !subtractValues.includes(val));
+    if (appends.length) {
+      if (!keys.length) keys = [""];
+      for (const part of appends) {
+        if (part === "index") {
+          keys = keys.map((key) => `${key}#${index + 1}`);
+        } else {
+          const text = resolveGroup(obj, part).join(", ");
+          keys = keys.map((key) => (key && text ? `${key} ${text}` : key || text));
         }
-
-        result = result.concat(value);
-        break; // Found a valid fallback, stop looking in this group
       }
+      keys = keys.filter(Boolean);
     }
+
+    result = result.concat(keys);
   }
   return result.length ? result.filter(Boolean) : [""];
 }
 
+// The text a plain filter term is searched in: the event as lowercased JSON, so
+// structured terms keep working (`"type":"mass"`, `byday:empty`, `!dates:empty`).
+//
+// Fields that only describe *other things* are left out, because a bare term such as
+// a place name (`ituren`) is a substring search and would otherwise hit them:
+//   place   the WHOLE place object (name, address, geo and every image URL).
+//           The event's `locations` already carries the place name. Without this an
+//           event in Zubieta matched "ituren" through the photo
+//           ".../Zubietako_joaldunak_iturendarren_bila.jpg" of the Zubieta place.
+//   link    URL slug of the event's own page (derived from its title)
+//   id      the editor's internal id: an opaque string a bare term could match by accident
+//   images / image
+//           image URLs. Only whether there are any is kept, so `images:empty` and
+//           `!images:empty` still work.
+export function searchableText(obj) {
+  const json = JSON.stringify(obj, (key, value) => {
+    if (key === "place" || key === "link" || key === "id") return undefined;
+    if (key === "images" || key === "image") {
+      if (Array.isArray(value)) return value.length ? ["…"] : value;
+      return value ? "…" : value;
+    }
+    return value;
+  });
+  return (json ?? "").toLowerCase().replaceAll('":[]', ":empty");
+}
+
+// Case/accent-insensitive form used to compare place names.
+const fold = (s) =>
+  String(s ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+
+// True when `name` appears as a whole word in one of the event's locations
+// (`locations`, else the place name). "ituren" matches "Ituren" and "Ituren (Iglesia)"
+// but not "Iturendarren"; "lesaka" matches "Residencia Andra Mari (Lesaka)".
+export function matchesLocation(obj, name) {
+  const wanted = fold(name);
+  if (!wanted) return false;
+  const escaped = wanted.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(^|[^\\p{L}\\p{N}])${escaped}($|[^\\p{L}\\p{N}])`, "u");
+  const names = [...toArray(obj?.locations), obj?.place?.name].filter(Boolean).map(fold);
+  return names.some((n) => re.test(n));
+}
+
+// Filter syntax: terms joined by `&` (AND), groups joined by `|` (OR), `!` negates a term.
+//   plain term        substring of the event's searchableText()
+//   location:<name>   exact: <name> is a whole word of one of the event's locations
+//                     (what a page for one place should use, e.g. "location:{{name}}")
 export function applyComplexFilter(obj, filter) {
   if (!filter) return true;
 
-  const content = JSON.stringify(obj).toLowerCase().replaceAll('":[]', ":empty");
+  const content = searchableText(obj);
 
   // 1. Split by OR (|) - Any one of these groups must be true
   const orParts = filter.toLowerCase().split("|");
@@ -108,7 +267,7 @@ export function applyComplexFilter(obj, filter) {
         searchTerm = searchTerm.slice(1).trim();
       }
 
-      const found = content.includes(searchTerm);
+      const found = searchTerm.startsWith("location:") ? matchesLocation(obj, searchTerm.slice("location:".length)) : content.includes(searchTerm);
 
       // If negated, we want NOT found. Otherwise, we want found.
       return isNegated ? !found : found;
@@ -144,7 +303,33 @@ function weekday(days) {
   return w;
 }
 
-export function formatDate(isoString, lang = "Español:es") {
+// Singular weekday names (index 0 = Sunday, like Date#getDay) for printing a
+// date. Not the same as the recurring-event forms in tr() ("Sábados",
+// "Astelehenetan"...), which read wrong in front of a date.
+const WEEKDAY_NAMES = {
+  eu: ["Igandea", "Astelehena", "Asteartea", "Asteazkena", "Osteguna", "Ostirala", "Larunbata"],
+  es: ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"],
+  en: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+  bg: ["Неделя", "Понеделник", "Вторник", "Сряда", "Четвъртък", "Петък", "Събота"],
+  it: ["Domenica", "Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato"],
+  ro: ["Duminică", "Luni", "Marți", "Miercuri", "Joi", "Vineri", "Sâmbătă"],
+  pt: ["Domingo", "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado"],
+  ca: ["Diumenge", "Dilluns", "Dimarts", "Dimecres", "Dijous", "Divendres", "Dissabte"],
+  ar: ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"],
+  de: ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"],
+  fr: ["Dimanche", "Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi"],
+};
+
+// Languages whose month names are lowercase in running text. formatDate keeps
+// the capital for the plain date; with the weekday they are lowercased
+// ("Martes 20 octubre"). English and German keep the capital.
+const LOWERCASE_MONTH_LANGS = new Set(["eu", "es", "bg", "it", "ro", "pt", "ca", "fr"]);
+
+// `options.weekday`: also print the weekday before the date, in the language's
+// own order:  es "Martes 20 octubre", en "Tuesday 20 October",
+//             eu "Asteartea, urriak 20".
+// Languages without a weekday table get the plain date.
+export function formatDate(isoString, lang = "Español:es", { weekday = false } = {}) {
   if (typeof isoString !== "string") return "";
   if (typeof lang !== "string") return isoString;
   const langCode = lang.split(":")[1];
@@ -170,7 +355,13 @@ export function formatDate(isoString, lang = "Español:es") {
   };
 
   const names = months[langCode] || months["default"];
-  return langCode === "eu" ? `${names[monthIndex]} ${date.getDate()} ${note}`.trim() : `${date.getDate()} ${names[monthIndex]} ${note}`.trim();
+  const formatted = langCode === "eu" ? `${names[monthIndex]} ${date.getDate()} ${note}`.trim() : `${date.getDate()} ${names[monthIndex]} ${note}`.trim();
+
+  const dayNames = weekday && WEEKDAY_NAMES[langCode];
+  if (!dayNames) return formatted;
+  const rest = LOWERCASE_MONTH_LANGS.has(langCode) ? formatted.toLowerCase() : formatted;
+  // The weekday is read from the same parsed date as the day of the month, so both always agree.
+  return langCode === "eu" ? `${dayNames[date.getDay()]}, ${rest}` : `${dayNames[date.getDay()]} ${rest}`;
 }
 
 function tr(str, lang = "Español:es") {
@@ -400,6 +591,31 @@ function hash(s) {
   return h.toString(36);
 }
 
+// Tag groups understood by grid() / Grid.vue. Inside one group only one tag is meant
+// to be active, so a *default* from a group must never be added when the user (or the
+// editor) already picked a tag of that group.
+export const TAG_GROUPS = {
+  layout: ["carousel", "3d", "masonry", "horizontal", "vertical"],
+  size: ["xs", "tiny", "small", "medium", "large", "xl", "wide"],
+};
+
+// Returns `tags` plus every default the user has not already overridden.
+// Pure: never mutates its input.
+export function defaultTags(tags, defaults = []) {
+  const current = Array.isArray(tags) ? tags : [];
+  const extra = defaults.filter((tag) => {
+    if (current.includes(tag)) return false;
+    const group = Object.values(TAG_GROUPS).find((g) => g.includes(tag));
+    return !group || !group.some((t) => current.includes(t));
+  });
+  return [...current, ...extra];
+}
+
+// Same, for a whole block: `<Grid :block="withDefaultTags(block, ['small'])">`.
+export function withDefaultTags(block, defaults = []) {
+  return { ...block, tags: defaultTags(block?.tags, defaults) };
+}
+
 export function grid(section) {
   let { tags = [], elements = [] } = section;
 
@@ -417,6 +633,8 @@ export function grid(section) {
     medium: "py-4 *:w-full *:sm:w-1/2 *:md:w-1/3 *:p-2 px-2",
     large: "py-4 *:w-full *:sm:w-2/3 *:p-2",
     xl: "py-4 *:w-full *:md:w-5/6 *:p-2",
+    // 1 column, 2 from md, 3 from lg: for wide cards (image + text side by side)
+    wide: "py-4 *:w-full *:md:w-1/2 *:lg:w-1/3 *:p-2 px-2",
   };
 
   // 2. Find the active size and direction
@@ -482,7 +700,7 @@ export async function getAddress(lat, lng, name, zoom = 17) {
       },
     });
 
-    // Nominatim may return a non-OK response (429 rate-limit, 403 blocked, etc.)
+    // Nominatim may return a non-OK response (429, 403, etc.)
     // with an XML/HTML error body instead of JSON. Bail out early with just the
     // map links.
     if (!response.ok) {

@@ -358,7 +358,7 @@ describe('GET /sites/:slug/registrations (organizers)', () => {
     expect(list).toMatchObject({ ok: true, total: 1, people: 12 });
     expect(list.registrations[0].email).toBe('ana@example.com');
     const csv = await (await req('?format=csv')).text();
-    expect(csv.split('\n')[0]).toBe('event,eventLabel,createdAt,name,phone,email,people,notes');
+    expect(csv.split('\n')[0]).toBe('event,eventLabel,createdAt,name,phone,email,people,notes,extra');
     expect(csv).toContain(`"'=HYPERLINK(""x"")"`);
   });
 });
