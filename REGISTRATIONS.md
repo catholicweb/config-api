@@ -6,15 +6,52 @@ below is the contract for these routes.)
 
 | Method | Path | Auth | Request | Response |
 |--------|------|------|---------|----------|
-| POST   | `/api/register` | Turnstile token in body | `{ site, event, eventLabel?, name, phone, email, people, notes?, consent: true, turnstile, lang?, pageUrl? }`: store an encrypted registration and email a confirmation with a personal edit link | `201 { ok, id, emailSent }` / `400/403/404/429/503` |
-| GET    | `/api/register/:id?k=<secret>` | secret from the emailed link | load a registration for the edit form | `200 { ok, site, event, eventLabel, name, phone, email, people, notes }` / `404/503` |
-| PUT    | `/api/register/:id` | secret in body | `{ k, name, phone, email, people, notes? }`: update | `200 { ok }` / `400/404/503` |
+| POST   | `/api/register` | Turnstile token in body | `{ site, event, eventLabel?, name, phone, email, people, notes?, consent: true, turnstile, lang?, pageUrl?, waitlist? }`: store an encrypted registration (`waitlist: true`: on the waiting list, see below) and email a confirmation with a personal edit link | `201 { ok, id, emailSent }` / `400/403/404/429/503` |
+| GET    | `/api/register/:id?k=<secret>` | secret from the emailed link | load a registration for the edit form | `200 { ok, site, event, eventLabel, name, phone, email, people, notes, extra, waitlist, editor }` / `404/503` |
+| PUT    | `/api/register/:id` | secret in body | `{ k, name, phone, email, people, notes?, extra?, waitlist? }`: update (`waitlist: false` only counts with an editor's link) | `200 { ok }` / `400/404/503` |
 | DELETE | `/api/register/:id?k=<secret>` | secret from the emailed link | cancel | `200 { ok }` / `404/503` |
-| GET    | `/sites/:slug/registrations` | `Bearer editor | admin` | optional `?event=<key>`, `?format=csv`: organizers read their decrypted sign-ups | `200 { ok, slug, total, people, registrations }` / `401/403/503` |
+| GET    | `/sites/:slug/registrations` | `Bearer editor | admin` | optional `?event=<key>`, `?format=csv`: organizers read their decrypted sign-ups | `200 { ok, slug, total, waitlisted, people, registrations }` (`people` = confirmed places only; each registration has `waitlist`) / `401/403/503` |
+| GET    | `/api/register/availability?site=&event=` | none (public, counts only) | what is left for an event | `200 { ok, closed: 'ended'\|'closed'\|null, max, taken, left, options: { [questionId]: { [label]: { left, full } } } }` |
 | GET    | `/sites/:slug/registrations/:id/edit-link` | `Bearer editor | admin` | edit link for one registration, to fix it on a visitor's behalf | `200 { ok, link }` / `401/403/404/503` |
 | GET    | `/sites/:slug/registrations/subscription` | `Bearer editor` | is the calling editor subscribed to organizer notifications? | `200 { ok, subscribed }` / `400/401/403/503` |
 | PUT    | `/sites/:slug/registrations/subscription` | `Bearer editor` | subscribe the calling editor | `200 { ok, subscribed: true }` |
 | DELETE | `/sites/:slug/registrations/subscription` | `Bearer editor` | unsubscribe | `200 { ok, subscribed: false }` |
+
+## Limits, closing date and waiting list
+
+An event (`config.calendar.events.list[]`, with its event type's `defaults` as fallback) can have:
+
+- `registrationMax`: maximum number of **people** (empty = no limit, `0` = closed).
+- `registrationEnd`: last day (`YYYY-MM-DD`, Spain time) on which new registrations are accepted.
+- On a "choice" question, a limit after an option, `Label;45`. It works like a switch/case: a limit closes the
+  group made of the options above it that have no limit yet, plus itself. `A`, `B;45`, `car;30` means A + B at most
+  45 people together, car at most 30. Options after the last limit are unlimited. `Size M;45` is a group of one.
+
+The limits are read from the site's `config.json` on the server, never from the request. They count people (the
+"number of people" of each registration). A new registration over a limit gets `409 { code: 'full', availability }`.
+A closed event (`registrationMax` 0 or past `registrationEnd`) works exactly like a full one: a normal registration gets
+`409 { code: 'closed' | 'ended' }` and only the waiting list (`waitlist: true`) is accepted (edits and cancellations are
+still allowed). Every extra question of the form is **required** (`400 { code: 'required' }`; an unticked checkbox counts
+as an answer; editors fixing old registrations are not checked).
+The check runs inside the `INSERT`/`UPDATE` statement itself (single statement on D1), so two people racing for the last
+place cannot both get it. A visitor's edit is only checked when it takes more places than before (more people, or a
+move into another limited group); an editor's edit (edit link from the editor) is never blocked.
+
+The chosen option of limited questions is also kept in the plaintext column `registrations.choices`
+(`{"<questionId>":"<option>"}`, not personal data), so the limit can be checked in SQL and the public availability
+endpoint can count without decrypting. The `choices` and `waitlist` columns are created on first use
+(`migrations/0003_registration_limits.sql`); older rows are filled in the first time an event with limits is used.
+
+**Waiting list.** When something is full the form offers "let me know if a space frees up". That is a **normal
+registration with a flag** (`POST /api/register` with `waitlist: true`; `registrations.waitlist = 1`): same fields, same
+encryption, same edit link and confirmation email (worded as "waiting list, your place is not reserved"). It holds no
+place: it bypasses the limits and is never counted (availability, the organizer notice's totals, `people` of the list).
+Taking someone off the list: an editor opening the registration with the editor's edit link (`GET /api/register/:id`
+returns `editor: true`) can save it with `waitlist: false`, never blocked by a limit (editors know best); the person
+themselves can do it with the link of their own email (`waitlist: false` in the `PUT`) once the organizers tell them
+there is room: it is checked like a new registration in the same statement (`409 full` if there is no room). A plain
+edit keeps them on the list. The organizers decide who gets the freed places and call or write to them by hand. **Nothing is emailed automatically when a place frees up** (no cron, no trigger).
+Organizers with the editor subscription get a "new waiting list entry" notice without personal data.
 
 ## Editors editing a registration
 

@@ -38,6 +38,8 @@ import {
 } from './index.js';
 import { notifySubscribers } from './registration-notify.js';
 import { DEFAULT_BRAND, siteBranding, brandedFrom } from './branding.js';
+import { registrationRules, closedReason, chosenOptions, hasUnknownOption, missingRequired, capacityWhere, parseOption } from './registration-limits.js';
+import { ensureSchema, backfillChoices, availability, getAvailability } from './registration-capacity.js';
 
 export const REG_ACTION = 'register';
 export const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
@@ -221,11 +223,11 @@ export async function verifyTurnstile(env, token, ip, hostnames) {
 // Validation
 // ---------------------------------------------------------------------------
 
-const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+export const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
 // Answers to the event's optional extra questions: [{ id, label, value }] (value: string or boolean).
 // Stored inside the encrypted blob, so no DB migration. undefined when the client sent none.
-function cleanExtra(v) {
+export function cleanExtra(v) {
   if (!Array.isArray(v)) return undefined;
   return v
     .slice(0, LIMITS.extra)
@@ -254,9 +256,9 @@ export function validateFields(d) {
   return { ok: true, fields: { name, phone, email: normalizeEmail(email), people, notes, ...(extra ? { extra } : {}) } };
 }
 
-const validEventKey = (k) => typeof k === 'string' && /^[A-Za-z0-9_.:-]{1,120}$/.test(k);
+export const validEventKey = (k) => typeof k === 'string' && /^[A-Za-z0-9_.:-]{1,120}$/.test(k);
 
-async function siteExists(env, slug) {
+export async function siteExists(env, slug) {
   return !!(await env.CONTENT.head(`${slug}/config.json`));
 }
 
@@ -277,6 +279,8 @@ const STRINGS = {
     edit: 'Si necesitas cambiar o cancelar tu inscripción, usa este enlace (personal, no lo compartas):',
     button: 'Modificar mi inscripción',
     ignore: 'Si no has hecho esta inscripción, puedes ignorar este correo.',
+    waitSubject: (ev) => `Lista de espera: ${ev}`,
+    waitIntro: 'Ahora mismo no quedan plazas, así que te hemos apuntado en la lista de espera. TU PLAZA NO ESTÁ RESERVADA: si queda una libre, los organizadores se pondrán en contacto contigo. Estos son los datos:',
   },
   en: {
     subject: (ev) => `Your registration: ${ev}`,
@@ -287,6 +291,8 @@ const STRINGS = {
     edit: 'If you need to change or cancel your registration, use this link (personal, please do not share it):',
     button: 'Edit my registration',
     ignore: 'If you did not make this registration, you can ignore this email.',
+    waitSubject: (ev) => `Waiting list: ${ev}`,
+    waitIntro: 'There are no places left right now, so we have put you on the waiting list. YOUR PLACE IS NOT RESERVED: if one becomes free, the organizers will get in touch. Here are the details:',
   },
 };
 
@@ -299,7 +305,7 @@ function brandHeader(brand) {
   return `<table cellpadding="0" cellspacing="0" style="margin:0 0 24px;"><tr><td style="padding-right:12px;vertical-align:middle;">${logo}</td><td style="vertical-align:middle;font-size:18px;font-weight:bold;color:#1a1a1a;">${esc(brand.name)}</td></tr></table>`;
 }
 
-export function buildEmail(lang, { eventLabel, fields, link, brand = DEFAULT_BRAND }) {
+export function buildEmail(lang, { eventLabel, fields, link, brand = DEFAULT_BRAND, waitlist = false }) {
   const answer = (v, en) => (v === true ? (en ? 'Yes' : 'Sí') : v === false ? 'No' : String(v));
   const t = STRINGS[String(lang || '').toLowerCase().startsWith('en') ? 'en' : 'es'];
   const rows = [
@@ -307,7 +313,8 @@ export function buildEmail(lang, { eventLabel, fields, link, brand = DEFAULT_BRA
     [t.email, fields.email], [t.people, String(fields.people)], [t.notes, fields.notes || '—'],
     ...(fields.extra || []).map((e) => [e.label, answer(e.value, t === STRINGS.en)]),
   ];
-  const text = `${t.hello(fields.name)}\n\n${t.intro}\n\n`
+  const intro = waitlist ? t.waitIntro : t.intro;
+  const text = `${t.hello(fields.name)}\n\n${intro}\n\n`
     + rows.map(([k, v]) => `${k}: ${v}`).join('\n')
     + `\n\n${t.edit}\n${link}\n\n${t.ignore}\n\n— ${brand.name}`;
   const html = `<!DOCTYPE html><html><body style="margin:0;padding:0;background:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
@@ -315,7 +322,7 @@ export function buildEmail(lang, { eventLabel, fields, link, brand = DEFAULT_BRA
 <table width="600" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:8px;border-top:4px solid ${esc(brand.color)};margin:24px 16px;padding:32px 24px;"><tr><td>
 ${brandHeader(brand)}
 <p style="margin:0 0 12px;color:#1a1a1a;font-size:16px;">${esc(t.hello(fields.name))}</p>
-<p style="margin:0 0 16px;color:#444;font-size:16px;">${esc(t.intro)}</p>
+<p style="margin:0 0 16px;color:#444;font-size:16px;">${esc(intro)}</p>
 <table cellpadding="6" cellspacing="0" style="margin:0 0 20px;font-size:15px;color:#333;">${rows
     .map(([k, v]) => `<tr><td style="color:#888;vertical-align:top;">${esc(k)}</td><td style="white-space:pre-wrap;">${esc(v)}</td></tr>`)
     .join('')}</table>
@@ -323,7 +330,7 @@ ${brandHeader(brand)}
 <p style="margin:0 0 20px;"><a href="${esc(link)}" style="display:inline-block;padding:12px 24px;background:${esc(brand.color)};color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">${esc(t.button)}</a></p>
 <p style="margin:0;color:#888;font-size:13px;">${esc(t.ignore)}</p>
 </td></tr></table></td></tr></table></body></html>`;
-  return { subject: t.subject(eventLabel), text, html };
+  return { subject: (waitlist ? t.waitSubject : t.subject)(eventLabel), text, html };
 }
 
 // `brand` (from siteBranding) sets the sender name; without it the default Parroquia App sender is used.
@@ -410,6 +417,17 @@ function later(ctx, promise) {
   return safe;
 }
 
+// Answers to limited questions are stored by their clean label (a stray ";45" is dropped).
+function normalizeExtra(extra, rules) {
+  if (!extra || !rules) return extra;
+  return extra.map((e) => (rules.limited.has(e.id) && typeof e.value === 'string' ? { ...e, value: parseOption(e.value).label } : e));
+}
+
+// Answers whose value differs from the previous ones (an old answer to an option that has since
+// been removed from the event must not block an unrelated edit).
+const changedAnswers = (extra, prevExtra) =>
+  (extra || []).filter((e) => (prevExtra || []).find((p) => p.id === e.id)?.value !== e.value);
+
 async function createRegistration(env, request, ctx) {
   const body = await readJsonBody(request);
   if (!body.ok) return json({ error: body.error }, 400);
@@ -438,6 +456,23 @@ async function createRegistration(env, request, ctx) {
   if (!captcha.ok) return json({ error: captcha.error }, captcha.status);
 
   const fields = checked.fields;
+  // Limits and closing date of the event (config.json, never the request): see registration-limits.js.
+  const rules = registrationRules(cfg, d.event);
+  // A full event or option offers "let me know if a space frees up": a normal registration with a
+  // flag. It takes no place (never counted, never checked against a limit) until the person (when
+  // there is room) or an editor unflags it. A closed event (max 0, past the end date) works the
+  // same way: it only accepts the waiting list.
+  const waitlist = d.waitlist === true;
+  const closed = closedReason(rules);
+  if (closed && !waitlist) return json({ error: 'registration closed', code: closed }, 409);
+  const missing = missingRequired(fields.extra, rules);
+  if (missing) return json({ error: `an answer is required: ${missing}`, code: 'required' }, 400);
+  if (hasUnknownOption(fields.extra, rules)) return json({ error: 'invalid option' }, 400);
+  if (fields.extra) fields.extra = normalizeExtra(fields.extra, rules);
+  const chosen = chosenOptions(fields.extra, rules);
+  const needsChoices = !!rules?.groups.length;
+  await ensureSchema(env);
+  if (needsChoices) await backfillChoices(env, keys, slug, d.event, rules);
   const now = Date.now();
   const mac = await emailDigest(keys, fields.email);
   const recent = await db(env)
@@ -460,27 +495,34 @@ async function createRegistration(env, request, ctx) {
   }
   // The visitor is only told "registered" after the row is confirmed: exactly one row written AND read back.
   let saved = false;
+  let full = false;
   try {
+    // The limits are checked inside the INSERT itself (one statement), so two people racing for the
+    // last place cannot both get it: zero rows written means "full".
+    const cap = waitlist ? { where: '', binds: [] } : capacityWhere({ site: slug, eventKey: d.event, people: fields.people, rules, chosen });
+    const cols = 'id, site, event_key, event_label, people, email_hmac, secret_hash, iv, data, created_at, updated_at, choices, waitlist';
+    const vals = [id, slug, d.event, eventLabel, fields.people, mac, await sha256Hex(secret), sealed.iv, sealed.data, now, now, needsChoices ? JSON.stringify(chosen) : null, waitlist ? 1 : 0];
+    const marks = vals.map(() => '?').join(',');
     const r = await db(env)
-      .prepare(
-        'INSERT INTO registrations (id, site, event_key, event_label, people, email_hmac, secret_hash, iv, data, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-      )
-      .bind(id, slug, d.event, eventLabel, fields.people, mac, await sha256Hex(secret), sealed.iv, sealed.data, now, now)
+      .prepare(cap.where ? `INSERT INTO registrations (${cols}) SELECT ${marks} WHERE ${cap.where}` : `INSERT INTO registrations (${cols}) VALUES (${marks})`)
+      .bind(...vals, ...cap.binds)
       .run();
     saved = r?.success !== false && Number(r?.meta?.changes) === 1;
+    full = !!cap.where && Number(r?.meta?.changes) === 0;
     if (saved) saved = !!(await db(env).prepare('SELECT id FROM registrations WHERE id = ?').bind(id).first());
   } catch (e) {
     console.error('registration: insert failed:', e?.message);
   }
+  if (full) return json({ error: 'full', code: 'full', availability: await availability(env, keys, slug, d.event, rules) }, 409);
   if (!saved) return json({ error: 'could not save registration' }, 500);
 
   const link = editLink(d.pageUrl, slug, hostnames, id, secret);
   // The visitor's confirmation wears the site's own branding (read from its config.json, never
   // from the request); emails to editors keep the Parroquia App branding.
   const brand = siteBranding(cfg, slug);
-  const sent = await sendRegistrationEmail(env, fields.email, buildEmail(lang, { eventLabel, fields, link, brand }), brand);
+  const sent = await sendRegistrationEmail(env, fields.email, buildEmail(lang, { eventLabel, fields, link, brand, waitlist }), brand);
   if (!sent.ok) console.error('registration: confirmation email failed:', sent.error);
-  later(ctx, notifySubscribers(env, slug, 'new', { eventKey: d.event, eventLabel, fields }));
+  later(ctx, notifySubscribers(env, slug, waitlist ? 'waitlist' : 'new', { eventKey: d.event, eventLabel, fields }));
   return json({ ok: true, id, emailSent: sent.ok }, 201);
 }
 
@@ -500,7 +542,7 @@ async function loadWithSecret(env, id, secret) {
 }
 
 async function getRegistration(env, id, url) {
-  const { row, res } = await loadWithSecret(env, id, url.searchParams.get('k'));
+  const { row, res, viaEditor } = await loadWithSecret(env, id, url.searchParams.get('k'));
   if (res) return res;
   const keys = await siteKeys(env, row.site);
   const data = keys && (await open(keys, row.site, id, row));
@@ -511,13 +553,16 @@ async function getRegistration(env, id, url) {
     event: row.event_key,
     eventLabel: row.event_label,
     name: data.name, phone: data.phone, email: data.email, people: data.people, notes: data.notes, extra: data.extra || [],
+    waitlist: !!row.waitlist,
+    // Opened with an editor's link: the form may offer to take the person off the waiting list.
+    editor: viaEditor,
   });
 }
 
 async function updateRegistration(env, id, request, ctx) {
   const body = await readJsonBody(request);
   if (!body.ok) return json({ error: body.error }, 400);
-  const { row, res } = await loadWithSecret(env, id, body.data?.k);
+  const { row, res, viaEditor } = await loadWithSecret(env, id, body.data?.k);
   if (res) return res;
   const checked = validateFields(body.data);
   if (!checked.ok) return json({ error: checked.error }, 400);
@@ -525,15 +570,44 @@ async function updateRegistration(env, id, request, ctx) {
   if (!keys) return json({ error: 'registrations not configured' }, 503);
   const prev = await open(keys, row.site, id, row);
   const f = checked.fields;
-  const sealed = await seal(keys, row.site, id, { ...f, extra: f.extra ?? prev?.extra ?? [], lang: prev?.lang || '', pageUrl: prev?.pageUrl || '' });
+  const rules = registrationRules(await loadSiteConfig(env, row.site), row.event_key);
+  if (!viaEditor && hasUnknownOption(changedAnswers(f.extra, prev?.extra), rules)) return json({ error: 'invalid option' }, 400);
+  const extra = normalizeExtra(f.extra ?? prev?.extra ?? [], rules);
+  const missing = viaEditor ? null : missingRequired(extra, rules); // editors may fix old registrations as they are
+  if (missing) return json({ error: `an answer is required: ${missing}`, code: 'required' }, 400);
+  const sealed = await seal(keys, row.site, id, { ...f, extra, lang: prev?.lang || '', pageUrl: prev?.pageUrl || '' });
   const check = await open(keys, row.site, id, sealed).catch(() => null);
   if (!check || check.email !== f.email) return json({ error: 'could not save registration' }, 500);
+
+  const needsChoices = !!rules?.groups.length;
+  const chosen = chosenOptions(extra, rules);
+  let cap = { where: '', binds: [] };
+  await ensureSchema(env);
+  if (needsChoices) await backfillChoices(env, keys, row.site, row.event_key, rules);
+  // Editors fixing a registration on a visitor's behalf can go over a limit (they know best);
+  // a visitor's edit is checked, but only when it takes more places than before. Someone on the
+  // waiting list holds no place, so a plain edit has nothing to check; but when they ask to take
+  // their place (`waitlist: false`, from the link of their email, once the organizers tell them there
+  // is room) it is checked like a new registration, in the same statement.
+  const takePlace = !viaEditor && !!row.waitlist && body.data?.waitlist === false;
+  if (rules && !viaEditor && (!row.waitlist || takePlace)) {
+    const prevChosen = row.choices ? JSON.parse(row.choices) : chosenOptions(prev?.extra, rules);
+    cap = capacityWhere({ site: row.site, eventKey: row.event_key, selfId: id, people: f.people, rules, chosen, prev: takePlace ? null : { people: row.people, chosen: prevChosen } });
+  }
+  const waitlist = viaEditor && typeof body.data?.waitlist === 'boolean' ? (body.data.waitlist ? 1 : 0) : takePlace ? 0 : row.waitlist ? 1 : 0;
+  const set = 'people = ?, email_hmac = ?, iv = ?, data = ?, updated_at = ?, waitlist = ?' + (needsChoices ? ', choices = ?' : '');
+  const vals = [f.people, await emailDigest(keys, f.email), sealed.iv, sealed.data, Date.now(), waitlist];
+  if (needsChoices) vals.push(JSON.stringify(chosen));
   const r = await db(env)
-    .prepare('UPDATE registrations SET people = ?, email_hmac = ?, iv = ?, data = ?, updated_at = ? WHERE id = ?')
-    .bind(f.people, await emailDigest(keys, f.email), sealed.iv, sealed.data, Date.now(), id)
+    .prepare(`UPDATE registrations SET ${set} WHERE id = ?${cap.where ? ` AND ${cap.where}` : ''}`)
+    .bind(...vals, id, ...cap.binds)
     .run();
   // Saved only if a row really changed (it may have been purged or cancelled meanwhile).
-  if (r?.success === false || Number(r?.meta?.changes) !== 1) return json({ error: 'not found' }, 404);
+  if (r?.success === false || Number(r?.meta?.changes) !== 1) {
+    const exists = cap.where && (await db(env).prepare('SELECT 1 AS x FROM registrations WHERE id = ?').bind(id).first());
+    if (exists) return json({ error: 'full', code: 'full', availability: await availability(env, keys, row.site, row.event_key, rules) }, 409);
+    return json({ error: 'not found' }, 404);
+  }
   later(ctx, notifySubscribers(env, row.site, 'updated', { eventKey: row.event_key, eventLabel: row.event_label, fields: f }));
   return json({ ok: true });
 }
@@ -558,6 +632,8 @@ export async function handleRegister(env, request, segments, url, ctx) {
   if (segments[0] !== 'api' || segments[1] !== 'register' || segments.length > 3) return null;
   const method = request.method.toUpperCase();
   if (segments.length === 2) return method === 'POST' ? createRegistration(env, request, ctx) : null;
+  // A fixed word, never a registration id (those are 32 hex characters).
+  if (segments[2] === 'availability') return method === 'GET' ? getAvailability(env, url) : null;
   const id = segments[2];
   if (method === 'GET') return getRegistration(env, id, url);
   if (method === 'PUT') return updateRegistration(env, id, request, ctx);
@@ -579,6 +655,7 @@ export async function listRegistrations(env, slug, url) {
   if (!db(env)) return json({ error: 'registrations not configured' }, 503);
   const keys = await siteKeys(env, slug);
   if (!keys) return json({ error: 'registrations not configured' }, 503);
+  await ensureSchema(env);
   const event = url.searchParams.get('event');
   const stmt = event
     ? db(env).prepare('SELECT * FROM registrations WHERE site = ? AND event_key = ? ORDER BY created_at').bind(slug, event)
@@ -591,6 +668,7 @@ export async function listRegistrations(env, slug, url) {
       id: row.id, event: row.event_key, eventLabel: row.event_label,
       createdAt: row.created_at, updatedAt: row.updated_at,
       name: data.name, phone: data.phone, email: data.email, people: row.people, notes: data.notes, extra: data.extra || [],
+      waitlist: !!row.waitlist,
     });
   }
   if (url.searchParams.get('format') === 'csv') {
@@ -602,7 +680,8 @@ export async function listRegistrations(env, slug, url) {
       headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store' },
     });
   }
-  return json({ ok: true, slug, total: items.length, people: items.reduce((n, i) => n + i.people, 0), registrations: items });
+  // `people` is the head count of confirmed places: people on the waiting list are not in it.
+  return json({ ok: true, slug, total: items.length, waitlisted: items.filter((i) => i.waitlist).length, people: items.filter((i) => !i.waitlist).reduce((n, i) => n + i.people, 0), registrations: items });
 }
 
 // GET /sites/:slug/registrations/:id/edit-link (caller already authorized for `slug`).
