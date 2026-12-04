@@ -64,6 +64,7 @@ export function findEvent(cfg, key) {
 }
 
 const FIELD_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const KINDS = ['text', 'textarea', 'checkbox', 'choice'];
 
 // "YYYY-MM-DD" (or "DD/MM/YYYY") -> "YYYY-MM-DD", or null.
 function isoDay(v) {
@@ -78,12 +79,13 @@ export const madridToday = (now = Date.now()) =>
   new Date(now).toLocaleDateString('en-CA', { timeZone: 'Europe/Madrid' });
 
 /**
- * What limits the event has: { max, end, groups, limited } or null when the event is not in the
- * config (then nothing is limited).
+ * What limits the event has: { max, end, groups, limited, fields } or null when the event is not in the
+ * config (then nothing is limited or required).
  *   max     number | null     maximum people (0 = closed)
  *   end     'YYYY-MM-DD' | null
  *   groups  [{ field, labels, limit }]   one per limit of a "choice" question
  *   limited Map(fieldId -> [all option labels])   the choice questions that have at least one limit
+ *   fields  [{ id, label, kind }]   the extra questions of the form (all of them are required)
  */
 export function registrationRules(cfg, key) {
   const e = findEvent(cfg, key);
@@ -101,7 +103,12 @@ export function registrationRules(cfg, key) {
     limited.set(String(f.id), options.map((o) => o.label));
     for (const g of fg) groups.push({ field: String(f.id), labels: g.labels, limit: g.limit });
   }
-  return { max, end: isoDay(e.registrationEnd), groups, limited };
+  // The extra questions, as the form shows them (web-template calendar-core.js asCustomFields).
+  const fields = (Array.isArray(e.customFields) ? e.customFields : [])
+    .filter((f) => f && typeof f === 'object' && f.id && String(f.label ?? '').trim())
+    .slice(0, 20)
+    .map((f) => ({ id: String(f.id), label: String(f.label).trim(), kind: KINDS.includes(f.kind) ? f.kind : 'text' }));
+  return { max, end: isoDay(e.registrationEnd), groups, limited, fields };
 }
 
 // 'ended' (past the end date), 'closed' (max people is 0) or null (open as far as dates go).
@@ -125,6 +132,18 @@ export function chosenOptions(extra, rules) {
     if (labels.includes(label)) out[String(e.id)] = label;
   }
   return out;
+}
+
+// Every extra question of the form is required: the label of the first one without an answer, or null.
+// A text/choice answer must not be empty; a checkbox always has an answer (ticked or not).
+export function missingRequired(extra, rules) {
+  const list = Array.isArray(extra) ? extra : [];
+  for (const f of rules?.fields ?? []) {
+    const a = list.find((e) => String(e?.id) === f.id);
+    const ok = f.kind === 'checkbox' ? typeof a?.value === 'boolean' : typeof a?.value === 'string' && a.value.trim() !== '';
+    if (!ok) return f.label;
+  }
+  return null;
 }
 
 // Does a limited question carry an answer that is not one of its options?

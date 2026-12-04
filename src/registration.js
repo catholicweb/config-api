@@ -38,7 +38,7 @@ import {
 } from './index.js';
 import { notifySubscribers } from './registration-notify.js';
 import { DEFAULT_BRAND, siteBranding, brandedFrom } from './branding.js';
-import { registrationRules, closedReason, chosenOptions, hasUnknownOption, capacityWhere, parseOption } from './registration-limits.js';
+import { registrationRules, closedReason, chosenOptions, hasUnknownOption, missingRequired, capacityWhere, parseOption } from './registration-limits.js';
 import { ensureSchema, backfillChoices, availability, getAvailability } from './registration-capacity.js';
 
 export const REG_ACTION = 'register';
@@ -459,9 +459,13 @@ async function createRegistration(env, request, ctx) {
   // Limits and closing date of the event (config.json, never the request): see registration-limits.js.
   const rules = registrationRules(cfg, d.event);
   const closed = closedReason(rules);
-  if (closed) return json({ error: 'registration closed', code: closed }, 409);
+  if (closed && !waitlist) return json({ error: 'registration closed', code: closed }, 409);
+  const missing = missingRequired(fields.extra, rules);
+  if (missing) return json({ error: `an answer is required: ${missing}`, code: 'required' }, 400);
   // A full event or option offers "let me know if a space frees up": a normal registration with a
-  // flag. It takes no place (never counted, never checked against a limit) until an editor unflags it.
+  // flag. It takes no place (never counted, never checked against a limit) until the person (when
+  // there is room) or an editor unflags it. A closed event (max 0, past the end date) works the
+  // same way: it only accepts the waiting list.
   const waitlist = d.waitlist === true;
   if (hasUnknownOption(fields.extra, rules)) return json({ error: 'invalid option' }, 400);
   if (fields.extra) fields.extra = normalizeExtra(fields.extra, rules);
@@ -569,6 +573,8 @@ async function updateRegistration(env, id, request, ctx) {
   const rules = registrationRules(await loadSiteConfig(env, row.site), row.event_key);
   if (!viaEditor && hasUnknownOption(changedAnswers(f.extra, prev?.extra), rules)) return json({ error: 'invalid option' }, 400);
   const extra = normalizeExtra(f.extra ?? prev?.extra ?? [], rules);
+  const missing = viaEditor ? null : missingRequired(extra, rules); // editors may fix old registrations as they are
+  if (missing) return json({ error: `an answer is required: ${missing}`, code: 'required' }, 400);
   const sealed = await seal(keys, row.site, id, { ...f, extra, lang: prev?.lang || '', pageUrl: prev?.pageUrl || '' });
   const check = await open(keys, row.site, id, sealed).catch(() => null);
   if (!check || check.email !== f.email) return json({ error: 'could not save registration' }, 500);
@@ -580,12 +586,15 @@ async function updateRegistration(env, id, request, ctx) {
   if (needsChoices) await backfillChoices(env, keys, row.site, row.event_key, rules);
   // Editors fixing a registration on a visitor's behalf can go over a limit (they know best);
   // a visitor's edit is checked, but only when it takes more places than before. Someone on the
-  // waiting list holds no place, so there is nothing to check; only an editor can take them off it.
-  if (rules && !viaEditor && !row.waitlist) {
+  // waiting list holds no place, so a plain edit has nothing to check; but when they ask to take
+  // their place (`waitlist: false`, from the link of their email, once the organizers tell them there
+  // is room) it is checked like a new registration, in the same statement.
+  const takePlace = !viaEditor && !!row.waitlist && body.data?.waitlist === false;
+  if (rules && !viaEditor && (!row.waitlist || takePlace)) {
     const prevChosen = row.choices ? JSON.parse(row.choices) : chosenOptions(prev?.extra, rules);
-    cap = capacityWhere({ site: row.site, eventKey: row.event_key, selfId: id, people: f.people, rules, chosen, prev: { people: row.people, chosen: prevChosen } });
+    cap = capacityWhere({ site: row.site, eventKey: row.event_key, selfId: id, people: f.people, rules, chosen, prev: takePlace ? null : { people: row.people, chosen: prevChosen } });
   }
-  const waitlist = viaEditor && typeof body.data?.waitlist === 'boolean' ? (body.data.waitlist ? 1 : 0) : row.waitlist ? 1 : 0;
+  const waitlist = viaEditor && typeof body.data?.waitlist === 'boolean' ? (body.data.waitlist ? 1 : 0) : takePlace ? 0 : row.waitlist ? 1 : 0;
   const set = 'people = ?, email_hmac = ?, iv = ?, data = ?, updated_at = ?, waitlist = ?' + (needsChoices ? ', choices = ?' : '');
   const vals = [f.people, await emailDigest(keys, f.email), sealed.iv, sealed.data, Date.now(), waitlist];
   if (needsChoices) vals.push(JSON.stringify(chosen));

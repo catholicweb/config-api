@@ -20,7 +20,7 @@ function makeD1() {
 }
 
 const KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
-const BUS = { id: 'bus', kind: 'choice', label: 'Bus', options: 'yes, from stop A\nyes, from stop B;3\nno, by car;2' };
+const BUS = { id: 'bus', kind: 'choice', label: 'Bus', options: 'yes, from stop A\nyes, from stop B;3\nno, by car;2\nmaybe' };
 let counter = 0;
 
 async function setup(event = {}) {
@@ -60,7 +60,7 @@ const call = (env, ctx, method, path, body, headers = {}) =>
 
 const reg = (over = {}) => ({
   site: 'demo', event: 'camp', eventLabel: 'Camp', name: 'Ana', phone: '+34 600 111 222',
-  email: `p${++counter}@example.com`, people: 1, consent: true, turnstile: 'tok', ...over,
+  email: `p${++counter}@example.com`, people: 1, consent: true, turnstile: 'tok', extra: [{ id: 'bus', label: 'Bus', value: 'maybe' }], ...over,
 });
 const bus = (value) => [{ id: 'bus', label: 'Bus', value }];
 
@@ -114,24 +114,50 @@ describe('option limits', () => {
   });
 });
 
-describe('closing', () => {
-  it('max 0 closes the form', async () => {
+describe('closing works like a full event: only the waiting list', () => {
+  it('max 0 refuses a normal registration but takes the waiting list', async () => {
     const { env, ctx } = await setup({ registrationMax: 0 });
     const res = await call(env, ctx, 'POST', '/api/register', reg());
     expect(res.status).toBe(409);
     expect((await res.json()).code).toBe('closed');
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ waitlist: true }))).status).toBe(201);
   });
-  it('a past end date closes the form; a future one does not', async () => {
+  it('a past end date does the same; a future one does not', async () => {
     const past = await setup({ registrationEnd: '2020-01-01' });
     const res = await call(past.env, past.ctx, 'POST', '/api/register', reg());
     expect(res.status).toBe(409);
     expect((await res.json()).code).toBe('ended');
+    expect((await call(past.env, past.ctx, 'POST', '/api/register', reg({ waitlist: true }))).status).toBe(201);
     const future = await setup({ registrationEnd: '2999-01-01' });
     expect((await call(future.env, future.ctx, 'POST', '/api/register', reg())).status).toBe(201);
   });
   it('an event that is not in the config is never limited', async () => {
     const { env, ctx } = await setup({ registrationMax: 0 });
     expect((await call(env, ctx, 'POST', '/api/register', reg({ event: 'imported-slug' }))).status).toBe(201);
+  });
+});
+
+describe('every extra question is required', () => {
+  const NOTE = { id: 'note', kind: 'text', label: 'Nota' };
+  const OK = { id: 'ok', kind: 'checkbox', label: 'Acepto' };
+  const answers = (over = {}) => [{ id: 'bus', label: 'Bus', value: 'maybe' }, { id: 'note', label: 'Nota', value: 'hola' }, { id: 'ok', label: 'Acepto', value: false }].map((a) => (a.id in over ? { ...a, value: over[a.id] } : a));
+
+  it('refuses a registration with a missing or blank answer (checkbox: unticked is an answer)', async () => {
+    const { env, ctx } = await setup({ customFields: [BUS, NOTE, OK] });
+    const post = (extra) => call(env, ctx, 'POST', '/api/register', reg({ extra }));
+    expect((await post(answers())).status).toBe(201); // unticked checkbox counts
+    expect((await post(answers({ note: '  ' }))).status).toBe(400);
+    expect((await post(answers({ bus: '' }))).status).toBe(400);
+    expect((await post(answers().filter((a) => a.id !== 'ok'))).status).toBe(400);
+    expect((await post(undefined)).status).toBe(400); // reg() default has only the bus answer
+    const body = await (await post(answers({ note: '' }))).json();
+    expect(body).toMatchObject({ code: 'required' });
+    expect(body.error).toContain('Nota');
+  });
+
+  it('also applies to the waiting list', async () => {
+    const { env, ctx } = await setup({ customFields: [BUS, NOTE] });
+    expect((await call(env, ctx, 'POST', '/api/register', reg({ waitlist: true, extra: bus('maybe') }))).status).toBe(400);
   });
 });
 
@@ -215,14 +241,14 @@ describe('waiting list (a registration with a flag)', () => {
     expect(m.text).toMatch(/NO EST\u00c1 RESERVADA|NOT RESERVED/);
   });
 
-  it('only an editor can take someone off the list; then the place counts', async () => {
+  it('a plain edit keeps them on the list; an editor can take them off; then the place counts', async () => {
     const { r2, env, ctx } = await setup();
     const sent = await mails();
     const mine = await (await call(env, ctx, 'POST', '/api/register', reg({ email: 'luis@example.com', people: 2, extra: bus('no, by car'), waitlist: true }))).json();
     const [, , secret] = sent.find((x) => x.to === 'luis@example.com').text.match(/edit=([0-9a-f]{32})\.([0-9a-f]{64})/);
     const body = (over) => ({ name: 'Luis', phone: '+34 600 111 222', email: 'luis@example.com', people: 2, extra: bus('no, by car'), ...over });
-    // the visitor's own link can edit but cannot unflag
-    expect((await call(env, ctx, 'PUT', `/api/register/${mine.id}`, { k: secret, ...body({ people: 1 }), waitlist: false })).status).toBe(200);
+    // the visitor's own link can edit without leaving the list
+    expect((await call(env, ctx, 'PUT', `/api/register/${mine.id}`, { k: secret, ...body({ people: 1 }) })).status).toBe(200);
     const got = await (await call(env, ctx, 'GET', `/api/register/${mine.id}?k=${secret}`)).json();
     expect(got).toMatchObject({ waitlist: true, editor: false, people: 1 });
     expect((await avail(env, ctx)).options.bus['no, by car'].left).toBe(2);
@@ -234,5 +260,24 @@ describe('waiting list (a registration with a flag)', () => {
     expect((await call(env, ctx, 'PUT', `/api/register/${mine.id}`, { k, ...body({ people: 1 }), waitlist: false })).status).toBe(200);
     expect((await avail(env, ctx)).options.bus['no, by car'].left).toBe(1);
     expect((await list(env, ctx, token)).waitlisted).toBe(0);
+  });
+
+  it('a visitor on the list can take their place with their own link, only if there is room', async () => {
+    const { env, ctx } = await setup();
+    const sent = await mails();
+    const mine = await (await call(env, ctx, 'POST', '/api/register', reg({ email: 'luis@example.com', people: 2, extra: bus('no, by car'), waitlist: true }))).json();
+    const [, , secret] = sent.find((x) => x.to === 'luis@example.com').text.match(/edit=([0-9a-f]{32})\.([0-9a-f]{64})/);
+    const put = (waitlist) => call(env, ctx, 'PUT', `/api/register/${mine.id}`, { k: secret, name: 'Luis', phone: '+34 600 111 222', email: 'luis@example.com', people: 2, extra: bus('no, by car'), ...(waitlist === undefined ? {} : { waitlist }) });
+    await call(env, ctx, 'POST', '/api/register', reg({ people: 1, extra: bus('no, by car') })); // car: 1 of 2 taken, 1 left
+    const refused = await put(false);
+    expect(refused.status).toBe(409); // 2 people do not fit in 1 place
+    expect((await refused.json()).code).toBe('full');
+    expect((await put(undefined)).status).toBe(200); // a plain edit keeps them on the list
+    expect(await (await call(env, ctx, 'GET', `/api/register/${mine.id}?k=${secret}`)).json()).toMatchObject({ waitlist: true });
+    // fewer people fit: the visitor confirms their own place
+    const one = await call(env, ctx, 'PUT', `/api/register/${mine.id}`, { k: secret, name: 'Luis', phone: '+34 600 111 222', email: 'luis@example.com', people: 1, extra: bus('no, by car'), waitlist: false });
+    expect(one.status).toBe(200);
+    expect(await (await call(env, ctx, 'GET', `/api/register/${mine.id}?k=${secret}`)).json()).toMatchObject({ waitlist: false });
+    expect((await avail(env, ctx)).options.bus['no, by car'].left).toBe(0);
   });
 });

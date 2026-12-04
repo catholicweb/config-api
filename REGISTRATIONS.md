@@ -28,12 +28,14 @@ An event (`config.calendar.events.list[]`, with its event type's `defaults` as f
   45 people together, car at most 30. Options after the last limit are unlimited. `Size M;45` is a group of one.
 
 The limits are read from the site's `config.json` on the server, never from the request. They count people (the
-"number of people" of each registration). A new registration over a limit gets `409 { code: 'full', availability }`;
-a closed event gets `409 { code: 'closed' | 'ended' }` (an edit or a cancellation is still allowed after the end date).
+"number of people" of each registration). A new registration over a limit gets `409 { code: 'full', availability }`.
+A closed event (`registrationMax` 0 or past `registrationEnd`) works exactly like a full one: a normal registration gets
+`409 { code: 'closed' | 'ended' }` and only the waiting list (`waitlist: true`) is accepted (edits and cancellations are
+still allowed). Every extra question of the form is **required** (`400 { code: 'required' }`; an unticked checkbox counts
+as an answer; editors fixing old registrations are not checked).
 The check runs inside the `INSERT`/`UPDATE` statement itself (single statement on D1), so two people racing for the last
 place cannot both get it. A visitor's edit is only checked when it takes more places than before (more people, or a
-move into another limited group); an editor's edit (edit link from the editor) is never blocked. A question left
-unanswered is not counted in any group.
+move into another limited group); an editor's edit (edit link from the editor) is never blocked.
 
 The chosen option of limited questions is also kept in the plaintext column `registrations.choices`
 (`{"<questionId>":"<option>"}`, not personal data), so the limit can be checked in SQL and the public availability
@@ -44,10 +46,11 @@ endpoint can count without decrypting. The `choices` and `waitlist` columns are 
 registration with a flag** (`POST /api/register` with `waitlist: true`; `registrations.waitlist = 1`): same fields, same
 encryption, same edit link and confirmation email (worded as "waiting list, your place is not reserved"). It holds no
 place: it bypasses the limits and is never counted (availability, the organizer notice's totals, `people` of the list).
-Only an editor can take someone off the list: the registration opened with the editor's edit link
-(`GET /api/register/:id` returns `editor: true`) can be saved with `waitlist: false`; a visitor's own link cannot.
-Unflagging is never blocked by a limit (editors know best), so the organizers decide who gets the freed places and
-call or write to them by hand. **Nothing is emailed automatically when a place frees up** (no cron, no trigger).
+Taking someone off the list: an editor opening the registration with the editor's edit link (`GET /api/register/:id`
+returns `editor: true`) can save it with `waitlist: false`, never blocked by a limit (editors know best); the person
+themselves can do it with the link of their own email (`waitlist: false` in the `PUT`) once the organizers tell them
+there is room: it is checked like a new registration in the same statement (`409 full` if there is no room). A plain
+edit keeps them on the list. The organizers decide who gets the freed places and call or write to them by hand. **Nothing is emailed automatically when a place frees up** (no cron, no trigger).
 Organizers with the editor subscription get a "new waiting list entry" notice without personal data.
 
 ## Editors editing a registration
