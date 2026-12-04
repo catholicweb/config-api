@@ -458,19 +458,15 @@ async function createRegistration(env, request, ctx) {
   const fields = checked.fields;
   // Limits and closing date of the event (config.json, never the request): see registration-limits.js.
   const rules = registrationRules(cfg, d.event);
-  const closed = closedReason(rules);
-  if (closed && !waitlist) return json({ error: 'registration closed', code: closed }, 409);
-  const missing = missingRequired(fields.extra, rules);
-  if (missing) return json({ error: `an answer is required: ${missing}`, code: 'required' }, 400);
-  const closed = closedReason(rules);
-  if (closed && !waitlist) return json({ error: 'registration closed', code: closed }, 409);
-  const missing = missingRequired(fields.extra, rules);
-  if (missing) return json({ error: `an answer is required: ${missing}`, code: 'required' }, 400);
   // A full event or option offers "let me know if a space frees up": a normal registration with a
   // flag. It takes no place (never counted, never checked against a limit) until the person (when
   // there is room) or an editor unflags it. A closed event (max 0, past the end date) works the
   // same way: it only accepts the waiting list.
   const waitlist = d.waitlist === true;
+  const closed = closedReason(rules);
+  if (closed && !waitlist) return json({ error: 'registration closed', code: closed }, 409);
+  const missing = missingRequired(fields.extra, rules);
+  if (missing) return json({ error: `an answer is required: ${missing}`, code: 'required' }, 400);
   if (hasUnknownOption(fields.extra, rules)) return json({ error: 'invalid option' }, 400);
   if (fields.extra) fields.extra = normalizeExtra(fields.extra, rules);
   const chosen = chosenOptions(fields.extra, rules);
