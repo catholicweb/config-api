@@ -1258,6 +1258,7 @@ export const DEFAULT_VERSION_LIMIT = 200; // GET /sites/:slug/versions page size
 // Content-Length pre-check; the body itself is streamed straight into R2.
 export const MAX_JSON_BODY = 1024 * 1024; // 1 MiB — auth/editors/clone/create JSON bodies
 export const MAX_PATCH_BODY = 5 * 1024 * 1024; // 5 MiB — config.json patch op payloads
+const PATCH_MAX_ATTEMPTS = 5; // read-modify-write retries when a concurrent save wins the race
 export const MAX_FILE_BYTE = 20 * 1024 * 1024; // 20 MiB — file content (PUT)
 
 // Auto-build: where to dispatch the deploy workflow when a site's config.json is
@@ -2368,25 +2369,40 @@ async function patchConfigFile(ctx, env, slug, request) {
   if (!Array.isArray(body?.ops) || body.ops.length === 0) {
     return Response.json({ ok: false, error: 'ops array required' }, { status: 400 });
   }
-  const obj = await env.CONTENT.get(key);
-  if (!obj) return new Response('Not Found', { status: 404 });
-  let doc;
-  try {
-    doc = JSON.parse(await obj.text());
-  } catch {
-    return Response.json(
-      { ok: false, error: 'Stored config.json is invalid JSON' },
-      { status: 500 }
-    );
+  // Optimistic concurrency: read -> apply -> write ONLY IF config.json is still the
+  // exact object we read (R2 conditional put on its etag). Without this two
+  // overlapping PATCHes (two editors, autosave + on-leave flush, an MCP client)
+  // both read the same doc and the second write silently erased the first one's
+  // changes while still answering ok. The ops are absolute, so on a lost race we
+  // simply re-read the newer doc and apply them again.
+  for (let attempt = 1; attempt <= PATCH_MAX_ATTEMPTS; attempt++) {
+    const obj = await env.CONTENT.get(key);
+    if (!obj) return new Response('Not Found', { status: 404 });
+    let doc;
+    try {
+      doc = JSON.parse(await obj.text());
+    } catch {
+      return Response.json(
+        { ok: false, error: 'Stored config.json is invalid JSON' },
+        { status: 500 }
+      );
+    }
+    // applyPatch mutates `doc` in place (only allocation is parse/stringify).
+    let { data, skipped } = applyPatch(doc, body.ops);
+    data = await updateSubscribedTo(data, env, { slug }); // opus-youtube: sync subscriptions
+    const text = JSON.stringify(data, null, 2) + '\n';
+    const version = await writeConfig(env, slug, text, undefined, { ifEtag: obj.etag });
+    if (version === null) continue; // someone saved in between: re-read and re-apply
+    // Auto-build: same as a config.json PUT (best-effort, fire-and-forget).
+    if (ctx?.waitUntil) ctx.waitUntil(githubDispatch(env, slug));
+    return Response.json({ ok: true, slug, key, data, skipped, version }, { status: 200 });
   }
-  // applyPatch mutates `doc` in place (only allocation is parse/stringify).
-  let { data, skipped } = applyPatch(doc, body.ops);
-  data = await updateSubscribedTo(data, env, { slug }); // opus-youtube: sync subscriptions
-  const text = JSON.stringify(data, null, 2) + '\n';
-  const version = await writeConfig(env, slug, text);
-  // Auto-build: same as a config.json PUT (best-effort, fire-and-forget).
-  if (ctx?.waitUntil) ctx.waitUntil(githubDispatch(env, slug));
-  return Response.json({ ok: true, slug, key, data, skipped, version }, { status: 200 });
+  // Persistent contention. Nothing was written; the editor keeps its baseline and
+  // pending changes, so a later save simply retries.
+  return Response.json(
+    { ok: false, error: 'config.json is being edited concurrently; please retry' },
+    { status: 409 }
+  );
 }
 
 // --- config.json version history ---
@@ -2420,8 +2436,29 @@ function versionTimestamp(id) {
 }
 
 // Version first, 'latest' second. Returns the new version id.
-async function writeConfig(env, slug, text, contentType = 'application/json; charset=utf-8') {
+//
+// Optional `{ ifEtag }` makes the live write conditional (compare-and-swap on the etag the
+// caller read). Returns null when the precondition failed, i.e. another save got there first;
+// nothing is written then. In that mode 'latest' is claimed FIRST and the history copy second,
+// so a lost race can never leave an orphan version entry for a document that never went live.
+// (If the history put then fails, the save itself still stands; only that undo point is missing.)
+async function writeConfig(env, slug, text, contentType = 'application/json; charset=utf-8', { ifEtag = null } = {}) {
   const id = newVersionId();
+  if (ifEtag) {
+    const stored = await env.CONTENT.put(`${slug}/config.json`, text, {
+      httpMetadata: { contentType, cacheControl: CACHE_REVALIDATE },
+      onlyIf: { etagMatches: ifEtag },
+    });
+    if (!stored) return null;
+    try {
+      await env.CONTENT.put(versionKey(slug, id), text, {
+        httpMetadata: { contentType, cacheControl: CACHE_IMMUTABLE },
+      });
+    } catch (err) {
+      console.error(`writeConfig: history copy failed for ${slug} (${id}):`, err);
+    }
+    return id;
+  }
   await env.CONTENT.put(versionKey(slug, id), text, {
     httpMetadata: { contentType, cacheControl: CACHE_IMMUTABLE },
   });
