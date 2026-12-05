@@ -61,6 +61,23 @@ function isIdSegment(seg) {
   return isPlainObject(seg) && typeof seg[ID_KEY] === 'string';
 }
 
+// A plain key segment must be a string and never `__proto__` (assigning it would
+// swap the node's prototype instead of creating a key, and silently "succeed").
+function isSafeKey(seg) {
+  return typeof seg === 'string' && seg !== '__proto__';
+}
+
+// A path is valid when it is non-empty and every segment is a safe string key
+// or an `{ id }` segment. Numbers/arrays/objects-without-id would otherwise be
+// coerced into junk keys such as "[object Object]".
+function isValidPath(path) {
+  if (!Array.isArray(path) || path.length === 0) return false;
+  for (const seg of path) {
+    if (!isIdSegment(seg) && !isSafeKey(seg)) return false;
+  }
+  return true;
+}
+
 function genUuid() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
   // Fallback for environments without crypto.randomUUID.
@@ -121,7 +138,40 @@ export function diff(baseline, current) {
   return ops;
 }
 
+// Coarse JSON kind of a value: 'array' | 'object' | 'scalar'.
+function kindOf(v) {
+  return Array.isArray(v) ? 'array' : isPlainObject(v) ? 'object' : 'scalar';
+}
+
+// null / undefined / '' / [] / {}: "nothing there". Swapping one empty-ish value
+// for another is deliberately NOT a change (e.g. '' vs [] for an empty list
+// field), otherwise the editor would stay dirty forever.
+function isEmptyish(v) {
+  if (v === null || v === undefined || v === '') return true;
+  if (Array.isArray(v)) return v.length === 0;
+  if (isPlainObject(v)) return Object.keys(v).length === 0;
+  return false;
+}
+
+function sameOrder(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 function diffNode(base, cur, path, ops) {
+  // A kind change the structural branches below cannot express: container ->
+  // scalar (object -> null would otherwise just empty the object to {}, and
+  // array -> null to []), or array <-> object. Replace the value wholesale.
+  // scalar -> container keeps going through the per-field / per-item path.
+  const bKind = kindOf(base);
+  const cKind = kindOf(cur);
+  if (bKind !== cKind && (cKind === 'scalar' || bKind !== 'scalar')) {
+    if (!(isEmptyish(base) && isEmptyish(cur))) {
+      ops.push({ op: 'set', path, value: deepClone(cur) });
+    }
+    return;
+  }
   const bArr = Array.isArray(base);
   const cArr = Array.isArray(cur);
   if (bArr || cArr) {
@@ -173,53 +223,72 @@ function diffArray(base, cur, path, ops) {
 }
 
 function diffKeyedArray(base, cur, path, ops) {
+  const hasId = (item) =>
+    isPlainObject(item) && typeof item[ID_KEY] === 'string' && item[ID_KEY].length > 0;
+
   const bMap = new Map();
   for (const item of base) {
-    if (isPlainObject(item) && typeof item[ID_KEY] === 'string') bMap.set(item[ID_KEY], item);
+    if (hasId(item)) bMap.set(item[ID_KEY], item);
   }
-  const baseOrder = base
-    .map((item) => (isPlainObject(item) ? item[ID_KEY] : undefined))
-    .filter((u) => typeof u === 'string');
+  const baseOrder = base.filter(hasId).map((item) => item[ID_KEY]);
+  const inCurIds = new Set();
+  for (const item of cur) {
+    if (hasId(item)) inCurIds.add(item[ID_KEY]);
+  }
 
+  // 1. Removals FIRST. A listAdd's `index` is the position in the NEW list, so
+  //    it only lands correctly once the removed items are already gone;
+  //    otherwise "remove the first item + append one" inserts the new item
+  //    before the last survivors.
+  for (const uuid of bMap.keys()) {
+    if (!inCurIds.has(uuid)) ops.push({ op: 'remove', path: path.concat({ [ID_KEY]: uuid }) });
+  }
+
+  // 2. Survivors recurse per field; new items become listAdd. An item whose id
+  //    was already used earlier in `cur` (duplicate id, e.g. from a careless
+  //    clone) is treated as new and gets a fresh id, instead of being re-added
+  //    with the SAME id on every save.
+  const curIds = [];
+  const seen = new Set();
   for (let i = 0; i < cur.length; i++) {
     const item = cur[i];
-    let uuid = isPlainObject(item) && typeof item[ID_KEY] === 'string' ? item[ID_KEY] : '';
-    const bItem = bMap.get(uuid);
+    let uuid = hasId(item) ? item[ID_KEY] : '';
+    const bItem = uuid && !seen.has(uuid) ? bMap.get(uuid) : undefined;
     if (bItem !== undefined) {
       // existing item -> recurse per-field at {...path, {id}}
       diffNode(bItem, item, path.concat({ [ID_KEY]: uuid }), ops);
-      bMap.delete(uuid);
     } else {
-      // new item (assign a uuid if it lacks one; the op's value carries it, and
-      // the editor adopts the server's merged config back, so it self-heals).
-      if (!uuid) uuid = genUuid();
-      const value = isPlainObject(item) ? { ...item } : { [ID_KEY]: uuid, value: item };
-      if (!value[ID_KEY]) value[ID_KEY] = uuid;
+      // new item (assign a uuid if it lacks one or reuses one; the op's value
+      // carries it, and the editor adopts the server's merged config back, so
+      // it self-heals).
+      if (!uuid || seen.has(uuid)) uuid = genUuid();
+      const value = isPlainObject(item) ? { ...item, [ID_KEY]: uuid } : { [ID_KEY]: uuid, value: item };
       ops.push({ op: 'listAdd', path, id: uuid, index: i, value: deepClone(value) });
     }
+    seen.add(uuid);
+    curIds.push(uuid);
   }
-  // Remaining base items: removed.
-  for (const uuid of bMap.keys()) {
-    ops.push({ op: 'remove', path: path.concat({ [ID_KEY]: uuid }) });
-  }
-  // Emit a reorder only when the resulting uuid order can't be reached by the
-  // listAdd/remove ops above (i.e. survivors were moved, or an insert happens
-  // mid-list). Pure appends (tail = new uuids, survivors keep relative order)
-  // need no reorder.
-  const curIds = [];
-  const seen = new Set();
-  for (const item of cur) {
-    const u = isPlainObject(item) ? item[ID_KEY] : undefined;
-    if (typeof u === 'string' && !seen.has(u)) {
-      seen.add(u);
-      curIds.push(u);
+
+  // 3. Emit a reorder only when the resulting uuid order can't be reached by the
+  //    ops above (survivors were moved, or an insert happens mid-list). Pure
+  //    tail appends (survivors keep relative order, new uuids at the end) need
+  //    no reorder.
+  const inCur = new Set(curIds);
+  const expected = [];
+  const placed = new Set();
+  for (const u of baseOrder) {
+    if (inCur.has(u) && !placed.has(u)) {
+      expected.push(u); // survivors in base order
+      placed.add(u);
     }
   }
-  const expected = [];
-  const inCur = new Set(curIds);
-  for (const u of baseOrder) if (inCur.has(u)) expected.push(u); // survivors in base order
-  for (const u of curIds) if (!expected.includes(u)) expected.push(u); // new uuids in cur order
-  if (curIds.length > 1 && curIds.join('|') !== expected.join('|')) {
+  for (const u of curIds) {
+    if (!placed.has(u)) {
+      expected.push(u); // new uuids in cur order
+      placed.add(u);
+    }
+  }
+  if (curIds.length > 1 && !sameOrder(curIds, expected)) {
     ops.push({ op: 'listReorder', path, ids: curIds.slice() });
   }
 }
@@ -264,7 +333,7 @@ function applyOp(root, op) {
 // `create`: if the item is absent (removed concurrently) the resolve fails
 // and the op becomes a no-op — last-edit-wins, never resurrects.
 function resolveToParent(root, path, create) {
-  if (!Array.isArray(path) || path.length === 0) return null;
+  if (!isValidPath(path)) return null;
   let node = root;
   for (let i = 0; i < path.length - 1; i++) {
     const seg = path[i];
@@ -314,10 +383,18 @@ function indexById(arr, id) {
 function applySet(root, path, value) {
   const p = resolveToParent(root, path, true);
   if (!p) return false;
+  // Never keep a reference to the op's own value: the same op object may be
+  // applied to more than one doc (e.g. a validation copy, then the real one).
+  value = deepClone(value);
   if (p.lastUuid !== undefined) {
+    // A keyed item must stay a plain object and keep its identity, otherwise
+    // the id -> index cache (and every later {id} segment) would go stale.
+    if (!isPlainObject(value)) return false;
     const idx = indexById(p.node, p.lastUuid);
     if (idx === -1) return false;
+    if (value[ID_KEY] !== p.lastUuid) value[ID_KEY] = p.lastUuid;
     p.node[idx] = value;
+    idIndexCache.delete(p.node);
     return true;
   }
   p.node[p.lastKey] = value;
@@ -346,6 +423,12 @@ function applyListAdd(root, path, id, index, value) {
   // strictly by resolveToParent regardless of this flag, so this can never
   // resurrect a concurrently-removed keyed item — only plain object
   // containers get auto-created.
+  // Work on a private copy (never alias/mutate the op) and settle the item's id
+  // up front, so a malformed op can't create parents or insert an id-less item.
+  value = deepClone(value);
+  if (!isPlainObject(value)) value = { [ID_KEY]: id, value };
+  if (typeof value[ID_KEY] !== 'string' || value[ID_KEY] === '') value[ID_KEY] = id;
+  if (typeof value[ID_KEY] !== 'string' || value[ID_KEY] === '') return false;
   const p = resolveToParent(root, path, true);
   if (!p || p.lastUuid !== undefined) return false;
   let arr = p.node[p.lastKey];
@@ -359,8 +442,9 @@ function applyListAdd(root, path, id, index, value) {
     arr = [];
     p.node[p.lastKey] = arr;
   }
-  if (!isPlainObject(value)) value = { [ID_KEY]: id, value };
-  if (!value[ID_KEY]) value[ID_KEY] = id;
+  // Idempotent: a replayed listAdd (lost response, overlapping autosave/flush)
+  // must not insert a second item with the same id, nor overwrite later edits.
+  if (indexById(arr, value[ID_KEY]) !== -1) return false;
   const pos =
     typeof index === 'number' && index >= 0 && index <= arr.length ? Math.floor(index) : arr.length;
   arr.splice(pos, 0, value);
