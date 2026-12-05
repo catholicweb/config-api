@@ -263,3 +263,79 @@ describe('PATCH /sites/:slug/config.json — diff apply', () => {
     expect(res.status).toBe(401);
   });
 });
+
+describe('PATCH /sites/:slug/config.json — concurrent saves (optimistic concurrency)', () => {
+  const CT = { contentType: 'application/json', cacheControl: CACHE_REVALIDATE };
+
+  async function setup() {
+    const r2 = new MockR2();
+    const env = await makeTestEnv(r2);
+    await seedSiteMarker(r2, 'myslug');
+    const { token } = await seedEditor(r2, env, 'editor@example.com', 'myslug');
+    const initial = { name: 'My Site', count: 0 };
+    await r2.put('myslug/config.json', JSON.stringify(initial, null, 2) + '\n', { httpMetadata: CT });
+    const patch = (ops) =>
+      dispatch(env, makeCtx(), 'PATCH', '/sites/myslug/config.json', {
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ops }),
+      });
+    return { r2, env, initial, patch };
+  }
+
+  // Make another writer land between the PATCH's read and its write.
+  function raceOnRead(r2, mutate, times) {
+    const realGet = r2.get.bind(r2);
+    let calls = 0;
+    let raced = 0;
+    r2.get = async (key, o) => {
+      const obj = await realGet(key, o);
+      if (key === 'myslug/config.json') {
+        calls++;
+        if (raced < times) {
+          raced++;
+          const cur = JSON.parse(await obj.text());
+          await r2.put(key, JSON.stringify(mutate(cur, raced), null, 2) + '\n', { httpMetadata: CT });
+        }
+      }
+      return obj;
+    };
+    return { reads: () => calls };
+  }
+
+  it('a save that loses the race re-reads and re-applies, keeping both changes', async () => {
+    const { r2, initial, patch } = await setup();
+    const probe = raceOnRead(r2, (cur) => ({ ...cur, other: 'from-editor-B' }), 1);
+    const res = await patch([{ op: 'set', path: ['count'], value: 42 }]);
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.ok).toBe(true);
+    expect(json.data).toEqual({ ...initial, count: 42, other: 'from-editor-B' });
+    expect(probe.reads()).toBe(2); // first attempt lost, second won (read before inspecting storage)
+    const stored = JSON.parse(await r2.getRawText('myslug/config.json'));
+    expect(stored).toEqual({ ...initial, count: 42, other: 'from-editor-B' });
+  });
+
+  it('answers 409 and writes nothing when contention persists', async () => {
+    const { r2, patch } = await setup();
+    const probe = raceOnRead(r2, (cur, n) => ({ ...cur, racer: n }), Infinity);
+    const res = await patch([{ op: 'set', path: ['count'], value: 42 }]);
+    expect(res.status).toBe(409);
+    expect((await res.json()).ok).toBe(false);
+    expect(probe.reads()).toBe(5);
+    const stored = JSON.parse(await r2.getRawText('myslug/config.json'));
+    expect(stored.count).toBe(0); // our patch never landed
+  });
+
+  it('a lost race leaves no orphan history entry', async () => {
+    const { r2, patch } = await setup();
+    raceOnRead(r2, (cur) => ({ ...cur, other: 1 }), 1);
+    await patch([{ op: 'set', path: ['count'], value: 7 }]);
+    const versions = (await r2.list({ prefix: 'myslug/' })).objects.filter((o) => o.key !== 'myslug/config.json');
+    // exactly one history copy (the winning attempt), and it holds the merged doc
+    const copies = await Promise.all(versions.map((o) => o.text()));
+    const merged = copies.filter((t) => JSON.parse(t).count === 7);
+    expect(merged).toHaveLength(1);
+    // the losing attempt would have produced {count:7} WITHOUT the racer's key: never stored
+    expect(copies.some((t) => JSON.parse(t).count === 7 && JSON.parse(t).other === undefined)).toBe(false);
+  });
+});

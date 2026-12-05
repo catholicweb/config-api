@@ -5,6 +5,8 @@ import { makeD1 } from './d1.js';
 // src/index.js: get, put, list, delete, head. Objects track their HTTP
 // metadata so tests can assert Cache-Control, content-type, etc.
 
+let etagSeq = 0;
+
 export class MockR2Object {
   constructor(key, value, httpMetadata) {
     this.key = key;
@@ -18,8 +20,9 @@ export class MockR2Object {
   }
 
   _computeEtag() {
-    // Simple deterministic etag based on key+size+timestamp
-    return `"${this.key}-${this.size}-${Date.now()}"`;
+    // Monotonic: every stored object gets a distinct etag (a time-based one could
+    // repeat within the same millisecond and defeat conditional-write tests).
+    return `"mock-etag-${++etagSeq}"`;
   }
 
   // Accept value as string, ArrayBuffer, Uint8Array, or Blob-like
@@ -113,8 +116,17 @@ export class MockR2 {
       }
       stored = new Uint8Array(await new Blob(chunks).arrayBuffer());
     }
+    // R2 conditional put: returns null (and writes nothing) when `onlyIf` fails.
+    const cond = options.onlyIf;
+    if (cond) {
+      const current = this._store.get(key);
+      if (cond.etagMatches !== undefined && (!current || current.etag !== cond.etagMatches)) return null;
+      if (cond.etagDoesNotMatch !== undefined && current &&
+          (cond.etagDoesNotMatch === '*' || current.etag === cond.etagDoesNotMatch)) return null;
+    }
     const entry = new MockR2Object(key, stored, options.httpMetadata || {});
     this._store.set(key, entry);
+    return entry;
   }
 
   async list(options = {}) {
