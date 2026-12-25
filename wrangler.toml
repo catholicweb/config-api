@@ -107,6 +107,8 @@ STATS_REPORT_MODE = "test"
 STATS_TEST_EMAIL = "arrietaeguren@gmail.com"
 # Test mode only loops over these slugs (comma-separated; case, accents and separators are ignored).
 STATS_TEST_SLUGS = "corazon-vicenta,47herri,bidaso,vocacion"
+# Recipient of the ready-written misas.org corrections in the report (empty: the reader types it).
+MISAS_EMAIL = ""
 
 [[r2_buckets]]
 binding = "CONTENT"

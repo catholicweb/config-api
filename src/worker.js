@@ -8,6 +8,7 @@ import { handleRegister, listRegistrations, registrationEditLink, purgeRegistrat
 import { handleSubscription } from './registration-notify.js';
 import { guardRequest } from './guards.js';
 import { runStatsReport, runStatsMaintenance } from './site-stats.js';
+import { runMisasCheck } from './misas-check.js';
 
 // Decode each path segment like index.js does (a decoded segment may not contain '/').
 function decodeSegments(pathname) {
@@ -96,6 +97,13 @@ export default {
       console.log('scheduled: site stats maintenance:', JSON.stringify(r));
     } catch (err) {
       console.error('scheduled: runStatsMaintenance failed:', err);
+    }
+    // Mass times against misas.org, one site a day (src/misas-check.js).
+    try {
+      const r = await runMisasCheck(env);
+      console.log('scheduled: misas check:', JSON.stringify(r));
+    } catch (err) {
+      console.error('scheduled: runMisasCheck failed:', err);
     }
     // Site traffic summary emails (src/site-stats.js): test mode daily, live mode on the 1st.
     try {

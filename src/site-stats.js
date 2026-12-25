@@ -35,6 +35,8 @@ import { readAuthState } from './index.js';
 import { esc, sendRegistrationEmail } from './registration.js';
 import { ensureBeacons } from './web-analytics.js';
 import { getMeta, setMeta, saveDaily, loadDaily, addMonthly, loadMonthly, purgeOld } from './stats-archive.js';
+import { checkSite, loadCheck } from './misas-check.js';
+import { misasSection } from './misas-report.js';
 
 // Free Cloudflare plan: Web Analytics keeps about a month; older numbers come from the archive (src/stats-archive.js).
 const RETENTION_DAYS = 30;
@@ -433,7 +435,16 @@ async function collectDiagnostics(env, sites, range) {
 }
 
 // Optional sources: a failure only drops their section. Add Google Search Console here.
-const SOURCES = [{ id: 'files', collect: collectFiles }];
+async function collectMisas(env, sites) {
+  const out = new Map();
+  for (const s of sites) {
+    const r = await loadCheck(env, s.slug);
+    if (r) out.set(s.slug, { ...r, email: env.MISAS_EMAIL });
+  }
+  return out;
+}
+
+const SOURCES = [{ id: 'files', collect: collectFiles }, { id: 'misas', collect: collectMisas }];
 
 /** slug -> { rum, files, ... } for the given sites and range. */
 export async function collectStats(env, sites, range, { diagnostics = false } = {}) {
@@ -578,6 +589,9 @@ export function buildReport(site, data, range, opts = {}) {
     sections.push(sectionTitle('Documentos más descargados'), hbars(files.map((f) => ({ label: f.name, value: f.downloads }))));
   }
 
+  const misas = misasSection(data.misas, { email: data.misas?.email, siteUrl: data.misas?.siteUrl });
+  if (misas.html) sections.push(misas.html);
+
   const note = `Solo se cuentan visitas de personas con un navegador: los robots, los buscadores y las peticiones técnicas de la web no aparecen. Quien tenga bloqueados los contadores tampoco, así que la cifra real puede ser algo mayor.`;
   const foot = `Resumen automático de parroquia.app para el editor principal de «${name}».`;
 
@@ -612,7 +626,7 @@ ${diag}
   const list = (title, items, unit = '') => (items.length ? ['', title, ...items.map((i) => `  - ${i.label}: ${nf(i.value)}${unit}`)] : []);
   lines.push(...list('Páginas más visitadas', pages), ...list('De dónde llegan', sources), ...list('Webs que te envían visitantes', refHosts));
   lines.push(...list('Países', countries), ...list('Dispositivos', devices, ' %'), ...list('Documentos más descargados', files.map((f) => ({ label: f.name, value: f.downloads }))));
-  lines.push('', note, foot);
+  lines.push(...misas.lines, '', note, foot);
   if (opts.testNote) lines.unshift(`[${opts.testNote}]`, '');
 
   return { subject: `${opts.testNote ? '[Prueba] ' : ''}Resumen de ${period} — ${name}`, text: lines.filter((l, i, a) => l !== '' || a[i - 1] !== '').join('\n'), html };
@@ -729,6 +743,14 @@ export async function runStatsReport(env, now = new Date()) {
   const slug = slugs.includes(env.STATS_TEST_SLUG) ? env.STATS_TEST_SLUG : pool[dayOfYear(now) % pool.length];
   const range = rollingRange(now, 30);
   const site = await loadSite(env, slug);
+  // Test mode shows a fresh comparison; in live mode the daily runMisasCheck has stored it.
+  if (env.REGDB) {
+    try {
+      await checkSite(env, slug, now);
+    } catch (e) {
+      console.error(`site-stats: ${slug} misas check failed:`, e?.message);
+    }
+  }
   try {
     const stats = await collectStats(env, [site], range, { diagnostics: true });
     const state = await readAuthState(env);
