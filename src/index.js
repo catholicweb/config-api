@@ -2131,7 +2131,8 @@ async function exchangeMagic(env, request) {
   if (!state) return Response.json({ error: 'auth state unavailable' }, { status: 503 });
 
   const record = state.magic[codeHash];
-  if (!record) return Response.json({ error: 'invalid or already-used magic code' }, { status: 404 });
+  // MCP sign-in codes are only good at /oauth/confirm, which asks for consent.
+  if (!record || record.kind === 'oauth') return Response.json({ error: 'invalid or already-used magic code' }, { status: 404 });
 
   if (typeof record.exp === 'number' && record.exp < Date.now()) {
     // Expired: consume it and refuse.

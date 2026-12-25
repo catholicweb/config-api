@@ -1,7 +1,7 @@
 // Regression tests for the security review fixes.
 import { describe, it, expect, vi } from 'vitest';
 import handler, { sha256Hex } from '../../src/index.js';
-import { register, authorizeGet } from '../../src/mcp-oauth.js';
+import { register, authorizeGet, authorizePost, confirmGet, confirmPost } from '../../src/mcp-oauth.js';
 import { MockR2, makeCtx, makeTestEnv, seedSiteMarker } from '../helpers/integration.js';
 import { makeD1 } from '../helpers/d1.js';
 
@@ -71,6 +71,26 @@ describe('security regressions', () => {
     const { client_id } = await ok.json();
     const page = await authorizeGet(env, new Request(`https://api.parroquia.app/oauth/authorize?client_id=${client_id}&response_type=code&code_challenge=x&code_challenge_method=S256`));
     expect(page.status).toBe(200);
+  });
+
+  it('an MCP sign-in code works at /oauth/confirm but not at /auth/magic', async () => {
+    const { env } = await setup();
+    const B = 'https://api.parroquia.app';
+    const { client_id } = await (await registerClient(env, 'https://e.com/cb')).json();
+    const form = await authorizeGet(env, new Request(`${B}/oauth/authorize?client_id=${client_id}&response_type=code&code_challenge=x&code_challenge_method=S256`));
+    const req = (await form.text()).match(/name="req" value="([^"]+)"/)[1];
+    const post = (path, data) => new Request(B + path, { method: 'POST', body: new URLSearchParams(data).toString() });
+    let link;
+    await authorizePost(env, post('/oauth/authorize', { req, email: 'victim@x.es' }), {
+      sendEmail: async (...args) => { link = args[4]; return { ok: true }; },
+    });
+    const code = new URL(link).searchParams.get('code');
+
+    const direct = await handler.fetch(new Request(`${B}/auth/magic`, { method: 'POST', body: JSON.stringify({ code }) }), env, makeCtx());
+    expect(direct.status).toBe(404);
+    // The refused attempt must not burn the code.
+    expect((await confirmGet(env, new Request(link))).status).toBe(200);
+    expect((await confirmPost(env, post('/oauth/confirm', { req, code, decision: 'allow' }))).status).toBe(302);
   });
 
   it('deleting a site removes its registrations and subscribers only', async () => {

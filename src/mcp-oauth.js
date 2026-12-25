@@ -249,7 +249,7 @@ export async function authorizePost(env, request, deps) {
   const slugs = (state.emails[normalizeEmail(email)] || []).filter(Boolean);
   if (slugs.length > 0) {
     const code = generateToken();
-    state.magic[await sha256Hex(code)] = { slug: slugs[0], email: normalizeEmail(email), exp: Date.now() + MAGIC_TTL_MS };
+    state.magic[await sha256Hex(code)] = { slug: slugs[0], email: normalizeEmail(email), exp: Date.now() + MAGIC_TTL_MS, kind: 'oauth' };
     const w = await writeAuthState(env, state);
     if (w.ok) {
       const link = `${new URL(request.url).origin}/oauth/confirm?code=${code}&req=${encodeURIComponent(form.req)}`;
@@ -267,7 +267,7 @@ export async function confirmGet(env, request) {
   const code = q.get('code') || '';
   const state = await readAuthState(env);
   const rec = state && state.magic[await sha256Hex(code)];
-  if (!req || !rec || rec.exp < Date.now()) {
+  if (!req || rec?.kind !== 'oauth' || rec.exp < Date.now()) {
     return page('Enlace no válido', '<h1>Enlace caducado o ya usado</h1><p>Vuelve a conectar desde tu cliente para recibir uno nuevo.</p>', 400);
   }
   const slugs = (state.emails[rec.email] || []).filter(Boolean);
@@ -287,7 +287,7 @@ export async function confirmPost(env, request) {
   const codeHash = await sha256Hex(String(form.code || ''));
   const state = await readAuthState(env);
   const rec = state && state.magic[codeHash];
-  if (!rec || rec.exp < Date.now()) return page('Enlace no válido', '<h1>Enlace caducado o ya usado</h1>', 400);
+  if (rec?.kind !== 'oauth' || rec.exp < Date.now()) return page('Enlace no válido', '<h1>Enlace caducado o ya usado</h1>', 400);
 
   delete state.magic[codeHash]; // single use
   const authCode = generateToken();
