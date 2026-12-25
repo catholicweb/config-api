@@ -63,7 +63,7 @@ export const EXTRA_TOOLS = [
   },
   {
     name: 'change_editor_email',
-    description: "Change an editor's email address for a site; their existing sessions keep working.",
+    description: "Change an editor's email address for a site; the old address is signed out and the new one is emailed a login link. You cannot change your own.",
     inputSchema: { type: 'object', properties: { slug: SLUG, from: EMAIL, to: EMAIL }, required: ['slug', 'from', 'to'] },
     annotations: { readOnlyHint: false, destructiveHint: true },
   },
@@ -219,6 +219,9 @@ export async function callExtraTool(name, args, ctx) {
         return res.ok ? text(data) : apiError(res, data);
       }
       case 'change_editor_email': {
+        if (String(args.from).trim().toLowerCase() === ctx.identity.email) {
+          return fail('Refusing to change your own email from an AI session (it would end this connection). Do it in the editor.');
+        }
         const { res, data } = await api(ctx, 'PATCH', `/sites/${slug}/editors`, { json: { from: args.from, to: args.to } });
         return res.ok ? text(data) : apiError(res, data);
       }

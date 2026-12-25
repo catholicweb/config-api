@@ -46,7 +46,7 @@ the code ever disagree, **the code wins** and this README must be corrected.
 | POST   | `/sites/:slug`           | `Bearer admin | editor` | `:slug` validated, not reserved; body `{ "email": "<addr>" }` — open to the admin or any editor who can edit at least one slug; provisions Cloudflare, copies the root `config.json` template into the site, grants `<email>` edit access, and emails a one-time magic link | `201 { ok, slug, sent, email }` / `400/401/403/409/502/503` |
 | POST   | `/sites/:slug/editors`   | `Bearer editor | admin` | `:slug` must exist; body `{ "email": "<addr>" }` — grant `<email>` edit access to the slug and email an invite/login link | `200 { ok, slug, sent, email }` / `400/401/403/404/502/503` |
 | GET    | `/sites/:slug/editors`   | `Bearer editor | admin` | `:slug` must exist — list the emails granted write access to **this** slug only | `200 { ok, slug, editors: [...] }` / `400/401/403/404/503` |
-| PATCH  | `/sites/:slug/editors`   | `Bearer editor | admin` | `:slug` must exist; body `{ "from": "<old>", "to": "<new>" }` — change an editor's email: re-grants `to` and re-binds `from`'s tokens so existing sessions keep working | `200 { ok, slug, from, to }` / `400/401/403/404/503` |
+| PATCH  | `/sites/:slug/editors`   | `Bearer editor | admin` | `:slug` must exist; body `{ "from": "<old>", "to": "<new>" }` — change an editor's email: re-grants `to`, revokes `from`'s sessions for the slug and emails `to` a login link | `200 { ok, slug, from, to, sent }` / `400/401/403/404/503` |
 | DELETE | `/sites/:slug/editors`   | `Bearer editor | admin` | `:slug` must exist; body `{ "email": "<addr>" }` — remove the editor and revoke their tokens for this slug | `200 { ok, slug, email }` / `400/401/403/404/503` |
 | POST   | `/auth/magic`            | —               | body `{ "code": "<64hex>" }` (one-time, from the email) | `200 { ok, slug, token }` / `400/404/410` |
 | POST   | `/auth/request`          | —               | body `{ "email": "<addr>" }` — email a one-time magic **login** link to every slug the address can edit (resolved server-side from the email grant); never grants access; returns a generic success either way | `200 { ok, email }` / `400/503` |
@@ -265,8 +265,8 @@ ability to onboard others):
 - **Remove** — `DELETE /sites/:slug/editors` with `{ "email" }` drops the slug from
   that email's grant and revokes that email's tokens for this slug.
 - **Rename** — `PATCH /sites/:slug/editors` with `{ "from", "to" }` re-grants the
-  target email and re-binds the source's tokens to it, so the editor keeps their
-  existing logged-in sessions across the address change.
+  target email, revokes the source's sessions for the slug and emails the target
+  a login link. Tokens are never moved between addresses.
 
 **Email-only login** (`POST /auth/request`) removes the slug from the request: the
 editor asks only for the address, and this endpoint emails a login link to **every**
