@@ -741,6 +741,10 @@ export function pruneAuthState(state) {
   for (const [hash, entry] of Object.entries(state.tokens)) {
     if (entry && entry.email != null && !state.emails[entry.email]) delete state.tokens[hash];
   }
+  // MCP clients registered before the oauth_clients table: drop expired or oversized ones.
+  for (const [id, client] of Object.entries(state.clients || {})) {
+    if (client.exp < now || client.r?.some((u) => u.length > 500)) delete state.clients[id];
+  }
 }
 
 // Write the whole auth store back as a single encrypted blob. `state` must come
@@ -1314,6 +1318,19 @@ async function updateSlugsJson(env, { add, remove } = {}) {
   await writeJsonMap(env, 'slugs.json', { slugs });
 }
 
+// Remove a site's registration data (personal data) from REGDB.
+async function deleteSiteRegistrations(env, slug) {
+  if (!env.REGDB) return;
+  for (const table of ['registrations', 'registration_subscribers']) {
+    try {
+      await env.REGDB.prepare(`DELETE FROM ${table} WHERE site = ?`).bind(slug).run();
+    } catch (err) {
+      // Both tables are created on first use; a missing one holds nothing.
+      if (!/no such table/i.test(String(err?.message))) throw err;
+    }
+  }
+}
+
 async function siteExists(env, slug) {
   // Use config.json as the site existence marker (always present for a valid
   // site, and the site is broken without it). One R2 head op.
@@ -1715,6 +1732,15 @@ async function deleteSite(ctx, env, slug) {
     return Response.json({ error: 'slug not found' }, { status: 404 });
   }
 
+  // Personal data first: if this fails the site still exists and the delete can
+  // be retried. Leftover rows would be readable by whoever re-creates the slug.
+  try {
+    await deleteSiteRegistrations(env, slug);
+  } catch (err) {
+    console.error(`deleteSite: ${slug} registrations not deleted:`, err);
+    return Response.json({ error: 'could not delete registrations; try again' }, { status: 503 });
+  }
+
   // 2. Best-effort Cloudflare resource cleanup (dependency order: domain →
   //    DNS → project). Log failures but never fail the endpoint — R2 and
   //    auth cleanup should proceed regardless.
@@ -1944,9 +1970,10 @@ async function removeEditor(env, request, slug) {
 
 /**
  * PATCH /sites/:slug/editors — change an editor's email address for `slug`.
- * Body `{ "from": "<old>", "to": "<new>" }`. Re-grants `to` and re-binds all of
- * `from`'s email-bound tokens for this slug to `to`, so the editor keeps their
- * existing logged-in sessions. Returns 404 if `from` isn't currently an editor.
+ * Body `{ "from": "<old>", "to": "<new>" }`. Re-grants `to`; all of
+ * `from`'s sessions for this slug are REVOKED and `to` is emailed a login link.
+ * Tokens must never be moved to another email: a token grants every site its
+ * email can edit. Returns 404 if `from` isn't currently an editor.
  */
 async function updateEditor(env, request, slug) {
   if (!(await siteExists(env, slug))) {
@@ -1967,6 +1994,8 @@ async function updateEditor(env, request, slug) {
     return Response.json({ error: 'from email is not an editor of this slug' }, { status: 404 });
   }
 
+  if (from === to) return Response.json({ ok: true, slug, from, to, sent: false }, { status: 200 });
+
   // Rebind the grant (dedupe into the target).
   state.emails[from] = state.emails[from].filter((s) => s !== slug);
   if (state.emails[from].length === 0) delete state.emails[from];
@@ -1974,13 +2003,15 @@ async function updateEditor(env, request, slug) {
   if (!toList.includes(slug)) toList.push(slug);
   state.emails[to] = toList;
 
-  // Rebind this slug's email-bound tokens from 'from' to 'to'.
-  for (const e of Object.values(state.tokens)) {
-    if (e.slug === slug && e.email === from) e.email = to;
+  // Revoke, never rebind: the new address has to prove it owns the mailbox.
+  for (const [hash, e] of Object.entries(state.tokens)) {
+    if (e.slug === slug && e.email === from) delete state.tokens[hash];
   }
   const res = await writeAuthState(env, state);
   if (!res.ok) return Response.json({ error: res.error }, { status: 503 });
-  return Response.json({ ok: true, slug, from, to }, { status: 200 });
+  const issued = await issueMagicLink(env, [slug], to);
+  if (!issued.ok) console.error(`updateEditor: login link for ${slug} not sent: ${issued.error}`);
+  return Response.json({ ok: true, slug, from, to, sent: issued.ok }, { status: 200 });
 }
 
 /**
@@ -2004,8 +2035,8 @@ async function sendMagicLinkEmail(env, email, slugs, code) {
     ? `Tu enlace de acceso a ${slugs[0]}`
     : 'Tus enlaces de acceso a Parroquia.app';
 
-  // Worker logs are not public — this makes the code clickable during local dev.
-  console.log(`[magic-link] slugs=${slugs.join(',')} to=${email} link=${link}`);
+  // Never log the link or code: anyone who can read the logs could sign in with it.
+  console.log(`[magic-link] slugs=${slugs.join(',')}`);
 
   // Plain-text body: list all slugs, one per line.
   const textSlugs = slugs.map((s) => `  • ${s}`).join('\n');
@@ -2100,7 +2131,8 @@ async function exchangeMagic(env, request) {
   if (!state) return Response.json({ error: 'auth state unavailable' }, { status: 503 });
 
   const record = state.magic[codeHash];
-  if (!record) return Response.json({ error: 'invalid or already-used magic code' }, { status: 404 });
+  // MCP sign-in codes are only good at /oauth/confirm, which asks for consent.
+  if (!record || record.kind === 'oauth') return Response.json({ error: 'invalid or already-used magic code' }, { status: 404 });
 
   if (typeof record.exp === 'number' && record.exp < Date.now()) {
     // Expired: consume it and refuse.

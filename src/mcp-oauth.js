@@ -104,30 +104,60 @@ function okRedirectUri(u) {
 }
 
 // ---- dynamic client registration (state-backed) ------------------------------
+// Clients live in their own table: registration is anonymous, so they must not
+// be able to grow the single credential row.
+const CLIENT_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+export const MAX_CLIENTS = 1000;
+const MAX_REDIRECT_URI = 500;
+
+async function clientsDb(env) {
+  if (!env.AUTHDB) return null;
+  await env.AUTHDB.prepare(
+    'CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, name TEXT NOT NULL, uris TEXT NOT NULL, created_at INTEGER NOT NULL)',
+  ).run();
+  return env.AUTHDB;
+}
+
+async function findClient(env, clientId) {
+  if (!clientId) return null;
+  const db = await clientsDb(env);
+  if (!db) return null;
+  const row = await db
+    .prepare('SELECT name, uris FROM oauth_clients WHERE client_id = ? AND created_at > ?')
+    .bind(clientId, Date.now() - CLIENT_TTL_MS)
+    .first();
+  if (row) return { n: row.name, r: JSON.parse(row.uris) };
+  // Clients registered before the table existed.
+  const state = await readAuthState(env);
+  const old = state?.clients && Object.hasOwn(state.clients, clientId) ? state.clients[clientId] : null;
+  return old && !(old.exp < Date.now()) ? old : null;
+}
+
 export async function register(env, request) {
   const body = await readJsonBody(request);
   if (!body.ok) return oauthError('invalid_client_metadata', body.error);
   const uris = body.data.redirect_uris;
-  if (!Array.isArray(uris) || uris.length === 0 || uris.length > 10 || !uris.every((u) => typeof u === 'string' && okRedirectUri(u))) {
+  if (!Array.isArray(uris) || uris.length === 0 || uris.length > 10 || !uris.every((u) => typeof u === 'string' && u.length <= MAX_REDIRECT_URI && okRedirectUri(u))) {
     return oauthError('invalid_redirect_uri', 'redirect_uris must be 1-10 https (or loopback http / app-scheme) URIs without fragments');
   }
   const name = typeof body.data.client_name === 'string' ? body.data.client_name.trim().slice(0, 80) : '';
   
   // 1. Generate a clean, dot-free client ID
   const clientId = generateToken();
-  const state = await readAuthState(env);
-  if (!state) return oauthError('server_error', 'auth state unavailable', 503);
+  const db = await clientsDb(env);
+  if (!db) return oauthError('server_error', 'auth state unavailable', 503);
 
-  // 2. Save client details in state (persisted alongside magic links & oauth codes)
-  state.clients = state.clients || {};
-  state.clients[clientId] = {
-    n: name || 'Cliente MCP',
-    r: uris,
-    exp: Date.now() + (365 * 24 * 60 * 60 * 1000) // 1 year expiry or remove exp if permanent
-  };
-
-  const w = await writeAuthState(env, state);
-  if (!w.ok) return oauthError('server_error', w.error, 503);
+  // 2. Save the client, then drop expired ones and anything beyond the cap (oldest first)
+  const now = Date.now();
+  await db
+    .prepare('INSERT INTO oauth_clients (client_id, name, uris, created_at) VALUES (?, ?, ?, ?)')
+    .bind(clientId, name || 'Cliente MCP', JSON.stringify(uris), now)
+    .run();
+  await db.prepare('DELETE FROM oauth_clients WHERE created_at < ?').bind(now - CLIENT_TTL_MS).run();
+  await db
+    .prepare('DELETE FROM oauth_clients WHERE client_id NOT IN (SELECT client_id FROM oauth_clients ORDER BY created_at DESC, rowid DESC LIMIT ?)')
+    .bind(MAX_CLIENTS)
+    .run();
 
   // 3. Return clean response with no dots in client_id
   return json({
@@ -156,8 +186,7 @@ export async function authorizeGet(env, request) {
   const q = new URL(request.url).searchParams;
   const clientIdParam = q.get('client_id');
   
-  const state = await readAuthState(env);
-  const client = state && state.clients && state.clients[clientIdParam];
+  const client = await findClient(env, clientIdParam);
   
   if (!client) return page('Error', '<h1>Cliente no válido</h1><p>El cliente MCP no está registrado.</p>', 400);
   
@@ -220,7 +249,7 @@ export async function authorizePost(env, request, deps) {
   const slugs = (state.emails[normalizeEmail(email)] || []).filter(Boolean);
   if (slugs.length > 0) {
     const code = generateToken();
-    state.magic[await sha256Hex(code)] = { slug: slugs[0], email: normalizeEmail(email), exp: Date.now() + MAGIC_TTL_MS };
+    state.magic[await sha256Hex(code)] = { slug: slugs[0], email: normalizeEmail(email), exp: Date.now() + MAGIC_TTL_MS, kind: 'oauth' };
     const w = await writeAuthState(env, state);
     if (w.ok) {
       const link = `${new URL(request.url).origin}/oauth/confirm?code=${code}&req=${encodeURIComponent(form.req)}`;
@@ -238,7 +267,7 @@ export async function confirmGet(env, request) {
   const code = q.get('code') || '';
   const state = await readAuthState(env);
   const rec = state && state.magic[await sha256Hex(code)];
-  if (!req || !rec || rec.exp < Date.now()) {
+  if (!req || rec?.kind !== 'oauth' || rec.exp < Date.now()) {
     return page('Enlace no válido', '<h1>Enlace caducado o ya usado</h1><p>Vuelve a conectar desde tu cliente para recibir uno nuevo.</p>', 400);
   }
   const slugs = (state.emails[rec.email] || []).filter(Boolean);
@@ -258,7 +287,7 @@ export async function confirmPost(env, request) {
   const codeHash = await sha256Hex(String(form.code || ''));
   const state = await readAuthState(env);
   const rec = state && state.magic[codeHash];
-  if (!rec || rec.exp < Date.now()) return page('Enlace no válido', '<h1>Enlace caducado o ya usado</h1>', 400);
+  if (rec?.kind !== 'oauth' || rec.exp < Date.now()) return page('Enlace no válido', '<h1>Enlace caducado o ya usado</h1>', 400);
 
   delete state.magic[codeHash]; // single use
   const authCode = generateToken();
