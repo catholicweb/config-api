@@ -1318,6 +1318,19 @@ async function updateSlugsJson(env, { add, remove } = {}) {
   await writeJsonMap(env, 'slugs.json', { slugs });
 }
 
+// Remove a site's registration data (personal data) from REGDB.
+async function deleteSiteRegistrations(env, slug) {
+  if (!env.REGDB) return;
+  for (const table of ['registrations', 'registration_subscribers']) {
+    try {
+      await env.REGDB.prepare(`DELETE FROM ${table} WHERE site = ?`).bind(slug).run();
+    } catch (err) {
+      // Both tables are created on first use; a missing one holds nothing.
+      if (!/no such table/i.test(String(err?.message))) throw err;
+    }
+  }
+}
+
 async function siteExists(env, slug) {
   // Use config.json as the site existence marker (always present for a valid
   // site, and the site is broken without it). One R2 head op.
@@ -1963,7 +1976,6 @@ async function removeEditor(env, request, slug) {
  * email can edit. Returns 404 if `from` isn't currently an editor.
  */
 async function updateEditor(env, request, slug) {
-  // (see the doc comment above: sessions are revoked, not moved)
   if (!(await siteExists(env, slug))) {
     return Response.json({ error: 'slug not found' }, { status: 404 });
   }
