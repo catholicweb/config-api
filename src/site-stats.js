@@ -200,7 +200,7 @@ async function rumRows(env, hosts, dimension, start, end) {
     const data = await gql(
       env,
       'account',
-      `rumPageloadEventsAdaptiveGroups(limit: ${ROW_LIMIT}, orderBy: [count_DESC], filter: { datetime_geq: "${isoTime(s)}", datetime_lt: "${isoTime(e)}", requestHost_in: ${hostList(hosts)} }) { count sum { visits } dimensions { requestHost ${dimension} } }`,
+      `rumPageloadEventsAdaptiveGroups(limit: ${ROW_LIMIT}, orderBy: [count_DESC], filter: { datetime_geq: "${isoTime(s)}", datetime_lt: "${isoTime(e)}", requestHost_in: ${hostList(hosts)} }) { count sum { visits } avg { sampleInterval } dimensions { requestHost ${dimension} } }`,
     );
     rows.push(...(data.rumPageloadEventsAdaptiveGroups || []));
   }
@@ -274,6 +274,7 @@ async function collectRum(env, sites, range) {
     const day = a.daily.find((d) => d.date === r.dimensions.date);
     const views = r.count || 0;
     const visits = r.sum?.visits || 0;
+    a.sample = Math.max(a.sample || 1, Math.round(r.avg?.sampleInterval || 1));
     if (day) {
       day.views += views;
       day.visits += visits;
@@ -453,7 +454,8 @@ export async function collectStats(env, sites, range, { diagnostics = false } = 
 }
 
 // ---------------------------------------------------------------------------
-// Report (HTML for email clients: tables + inline styles, no images, no JS)
+// Report (HTML for email clients: tables + inline styles, no JS; the only image is the
+// device pie, whose legend says the same in text for readers who block images)
 // ---------------------------------------------------------------------------
 
 const C = { primary: '#0066cc', track: '#e9eef5', text: '#1a1a1a', body: '#444', muted: '#888', up: '#1a7f37', down: '#c62828' };
@@ -488,9 +490,9 @@ function dailyChart(daily) {
     .map((d) => {
       const h = d.visits ? Math.max(3, Math.round((d.visits / max) * 100)) : 0;
       const bar = h
-        ? `<table width="100%" cellpadding="0" cellspacing="0"><tr><td height="${h}" bgcolor="${C.primary}" title="${esc(`${d.date}: ${d.visits}`)}" style="font-size:0;line-height:0;">&nbsp;</td></tr></table>`
+        ? `<div title="${esc(`${d.date}: ${d.visits}`)}" style="height:${h}px;line-height:${h}px;font-size:1px;background-color:${C.primary};">&nbsp;</div>`
         : '';
-      return `<td valign="bottom" style="padding:0 1px;height:104px;">${bar}</td>`;
+      return `<td valign="bottom" height="104" style="padding:0 1px;height:104px;vertical-align:bottom;">${bar}</td>`;
     })
     .join('');
   const labels = daily
@@ -515,10 +517,26 @@ function hbars(items, unit = '') {
 <td style="font-size:14px;color:#333;padding-bottom:3px;">${esc(trunc(i.label, 52))}</td>
 <td align="right" style="font-size:14px;color:#333;padding-bottom:3px;white-space:nowrap;">${esc(nf(i.value) + unit)}</td></tr>
 <tr><td colspan="2"><table width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed;"><tr>
-<td width="${pct}%" height="8" bgcolor="${C.primary}" style="font-size:0;line-height:0;">&nbsp;</td>${rest ? `<td width="${rest}%" height="8" bgcolor="${C.track}" style="font-size:0;line-height:0;">&nbsp;</td>` : ''}
+<td width="${pct}%" height="8" bgcolor="${C.primary}" style="height:8px;line-height:8px;font-size:8px;background-color:${C.primary};">&nbsp;</td>${rest ? `<td width="${rest}%" height="8" bgcolor="${C.track}" style="height:8px;line-height:8px;font-size:8px;background-color:${C.track};">&nbsp;</td>` : ''}
 </tr></table></td></tr></table>`;
     })
     .join('');
+}
+
+const PIE_COLORS = ['#0066cc', '#f59e0b', '#10b981', '#9ca3af'];
+
+/** Pie drawn by quickchart.io (email clients run no SVG or JS); only the percentages are sent to it. */
+function pie(items) {
+  const chart = {
+    type: 'pie',
+    data: { datasets: [{ data: items.map((i) => i.value), backgroundColor: PIE_COLORS.slice(0, items.length) }] },
+    options: { legend: { display: false }, plugins: { datalabels: { display: false } } },
+  };
+  const src = `https://quickchart.io/chart?w=140&h=140&c=${encodeURIComponent(JSON.stringify(chart))}`;
+  const legend = items
+    .map((i, n) => `<div style="font-size:14px;color:#333;line-height:1.9;"><span style="display:inline-block;width:10px;height:10px;background-color:${PIE_COLORS[n]};"></span>&nbsp; ${esc(i.label)}: ${esc(nf(i.value))} %</div>`)
+    .join('');
+  return `<table cellpadding="0" cellspacing="0"><tr><td style="padding-right:18px;"><img src="${esc(src)}" width="140" height="140" alt="" style="display:block;"></td><td valign="middle">${legend}</td></tr></table>`;
 }
 
 const SOURCE_LABEL = { direct: 'Directo (dirección escrita, favoritos, apps)', search: 'Buscadores (Google, Bing…)', social: 'Redes sociales y mensajería', other: 'Enlaces desde otras webs' };
@@ -572,7 +590,7 @@ export function buildReport(site, data, range, opts = {}) {
       }
     }
     if (countries.length) sections.push(sectionTitle('Desde dónde te visitan'), hbars(countries));
-    if (devices.length) sections.push(sectionTitle('Dispositivos'), hbars(devices, ' %'));
+    if (devices.length) sections.push(sectionTitle('Dispositivos'), pie(devices));
   }
   if (files.length) {
     sections.push(sectionTitle('Documentos más descargados'), hbars(files.map((f) => ({ label: f.name, value: f.downloads }))));
@@ -581,6 +599,12 @@ export function buildReport(site, data, range, opts = {}) {
   const note = `Solo se cuentan visitas de personas con un navegador: los robots, los buscadores y las peticiones técnicas de la web no aparecen. Quien tenga bloqueados los contadores tampoco, así que la cifra real puede ser algo mayor.`;
   const foot = `Resumen automático de parroquia.app para el editor principal de «${name}».`;
 
+  const estimate = rum.sample > 1
+    ? `Cifras estimadas: Cloudflare ha contado 1 de cada ${rum.sample} páginas y multiplica el resultado, así que los números pequeños son solo orientativos.`
+    : '';
+  const warning = opts.warning
+    ? `<div style="margin:0 0 20px;padding:10px 14px;background:#fdecea;border:1px solid #f5c2c0;border-radius:6px;font-size:13px;color:${C.down};">${esc(opts.warning)}</div>`
+    : '';
   const banner = opts.testNote
     ? `<div style="margin:0 0 20px;padding:10px 14px;background:#fff7d6;border:1px solid #f0dc82;border-radius:6px;font-size:13px;color:#5c4b00;">${esc(opts.testNote)}</div>`
     : '';
@@ -588,13 +612,14 @@ export function buildReport(site, data, range, opts = {}) {
 
   const html = `<!DOCTYPE html><html lang="es"><body style="margin:0;padding:0;background:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
 <table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
-<table width="600" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:8px;margin:24px 16px;padding:32px 24px;max-width:600px;"><tr><td>
-${banner}<p style="margin:0;color:${C.muted};font-size:13px;">Resumen de visitas · ${esc(cap(period))}</p>
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:8px;margin:12px 0;max-width:600px;"><tr><td style="padding:24px 16px;">
+${warning}${banner}<p style="margin:0;color:${C.muted};font-size:13px;">Resumen de visitas · ${esc(cap(period))}</p>
 <p style="margin:2px 0 14px;color:${C.text};font-size:24px;font-weight:bold;">${esc(name)}</p>
 <p style="margin:0 0 18px;color:${C.body};font-size:15px;line-height:1.5;">${intro}</p>
 <table width="100%" cellpadding="0" cellspacing="0"><tr>
 ${kpiCell('Visitas', nf(rum.visits), dVisits)}${kpiCell('Páginas vistas', nf(rum.views), dViews)}${kpiCell('Páginas por visita', ppv ? ppv.toFixed(1).replace('.', ',') : '—', null)}
 </tr></table>
+${estimate ? `<p style="margin:8px 0 0;font-size:12px;color:${C.muted};">${esc(estimate)}</p>` : ''}
 ${sections.join('\n')}
 <p style="margin:28px 0 6px;color:${C.muted};font-size:12px;line-height:1.5;">${esc(note)}</p>
 <p style="margin:0;color:${C.muted};font-size:12px;">${esc(foot)}</p>
@@ -608,7 +633,9 @@ ${diag}
     `Páginas vistas: ${nf(rum.views)} (${dViews.text})`,
     ppv ? `Páginas por visita: ${ppv.toFixed(1).replace('.', ',')}` : '',
     day ? `Día con más visitas: ${day}` : '',
+    estimate,
   ];
+  if (opts.warning) lines.unshift(opts.warning, '');
   const list = (title, items, unit = '') => (items.length ? ['', title, ...items.map((i) => `  - ${i.label}: ${nf(i.value)}${unit}`)] : []);
   lines.push(...list('Páginas más visitadas', pages), ...list('De dónde llegan', sources), ...list('Webs que te envían visitantes', refHosts));
   lines.push(...list('Países', countries), ...list('Dispositivos', devices, ' %'), ...list('Documentos más descargados', files.map((f) => ({ label: f.name, value: f.downloads }))));
@@ -734,7 +761,9 @@ export async function runStatsReport(env, now = new Date()) {
     const state = await readAuthState(env);
     const editor = mainEditor(state, slug);
     const note = `Modo prueba: informe de «${slug}» (${range.label}). En producción se enviaría el día 1 de cada mes al editor principal: ${editor || 'ninguno encontrado'}.`;
-    const r = await sendWithRetry(env, to, buildReport(site, stats.get(slug), range, { testNote: note, diagnostics: true }));
+    const missing = await findMissingBeacons(env, [...site.hosts], now).catch(() => []);
+    const warning = missing.length ? `Aviso: no se detecta el contador de visitas en ${missing.join(', ')}. Sus visitas no se están contando.` : '';
+    const r = await sendWithRetry(env, to, buildReport(site, stats.get(slug), range, { testNote: note, diagnostics: true, warning }));
     if (!r.ok) console.error('site-stats: test email failed:', r.error);
     return { sent: r.ok ? 1 : 0, slug };
   } catch (e) {
@@ -802,14 +831,39 @@ export async function archiveStats(env, sites, now = new Date()) {
   return { days: per.size, dimRows };
 }
 
+const MAX_PAGE_CHECKS = 8; // the cron shares one budget of 50 subrequests
+
+/**
+ * Hosts with no beacon data in the last week AND no beacon script in their home page.
+ * A host registered in Web Analytics can still lack the script, so the list of
+ * registered sites is not enough.
+ */
+export async function findMissingBeacons(env, hosts, now = new Date()) {
+  const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const rows = await rumRows(env, hosts, 'date', today - 7 * DAY, today);
+  const seen = new Set(rows.filter((r) => r.count > 0).map((r) => String(r.dimensions.requestHost || '').toLowerCase()));
+  const missing = [];
+  for (const host of hosts.filter((h) => !seen.has(h)).slice(0, MAX_PAGE_CHECKS)) {
+    try {
+      const res = await fetch(`https://${host}/`, { headers: { Accept: 'text/html', 'User-Agent': 'Mozilla/5.0 (parroquia.app beacon check)' }, signal: AbortSignal.timeout(8000) });
+      if (res.ok && !(await res.text()).includes('static.cloudflareinsights.com/beacon')) missing.push(host);
+    } catch {
+      /* unreachable: nothing can be said about its beacon */
+    }
+  }
+  return missing;
+}
+
 async function notifyBeacons(env, b, now) {
   const to = env.STATS_TEST_EMAIL;
   if (!to || !env.RESEND_API_KEY) return;
   // Only mail the developer when something changed, or weekly (Mondays) while something keeps failing.
-  if (!b.created.length && !(b.failed.length && now.getUTCDay() === 1)) return;
+  const missing = b.missing || [];
+  if (!b.created.length && !missing.length && !(b.failed.length && now.getUTCDay() === 1)) return;
   const list = (title, items) => (items.length ? ['', title, ...items.map((i) => `  - ${i}`)] : []);
   const text = [
     `Contador de visitas (Cloudflare Web Analytics): ${b.ok.length} ya instalados, ${b.created.length} instalados ahora, ${b.failed.length} con error, ${b.external.length} dominios propios sin contador, ${b.pending.length} pendientes.`,
+    ...list('SIN CONTADOR (sus visitas no se cuentan)', missing),
     ...list('Instalados ahora', b.created),
     ...list('Con error', b.failed.map((f) => `${f.host}: ${f.error}`)),
     ...list('Dominios propios (hay que añadir el snippet en la web)', b.external),
@@ -829,6 +883,14 @@ export async function runStatsMaintenance(env, now = new Date()) {
   try {
     const b = await ensureBeacons(env, [...new Set(sites.flatMap((s) => [...s.hosts]))]);
     out.beacons = { ok: b.ok.length, created: b.created, failed: b.failed, external: b.external, pending: b.pending.length, skipped: b.skipped };
+    // Weekly (Mondays): look for hosts that are not counting, whatever the list above says.
+    if (now.getUTCDay() === 1) {
+      b.missing = await findMissingBeacons(env, [...new Set(sites.flatMap((s) => [...s.hosts]))], now).catch((e) => {
+        console.error('site-stats: missing beacon check failed:', e?.message);
+        return [];
+      });
+      out.beacons.missing = b.missing;
+    }
     await notifyBeacons(env, b, now);
   } catch (e) {
     out.beaconError = String(e?.message || e);
