@@ -35,7 +35,7 @@ import { readAuthState } from './index.js';
 import { esc, sendRegistrationEmail } from './registration.js';
 import { ensureBeacons } from './web-analytics.js';
 import { getMeta, setMeta, saveDaily, loadDaily, addMonthly, loadMonthly, purgeOld } from './stats-archive.js';
-import { checkSite, loadCheck } from './misas-check.js';
+import { loadCheck } from './misas-check.js';
 import { misasSection } from './misas-report.js';
 
 // Free Cloudflare plan: Web Analytics keeps about a month; older numbers come from the archive (src/stats-archive.js).
@@ -438,8 +438,12 @@ async function collectDiagnostics(env, sites, range) {
 async function collectMisas(env, sites) {
   const out = new Map();
   for (const s of sites) {
-    const r = await loadCheck(env, s.slug);
-    if (r) out.set(s.slug, { ...r, email: env.MISAS_EMAIL });
+    try {
+      const r = await loadCheck(env, s.slug);
+      if (r) out.set(s.slug, { ...r, email: env.MISAS_EMAIL });
+    } catch (e) {
+      console.error(`site-stats: ${s.slug} misas check unreadable:`, e?.message);
+    }
   }
   return out;
 }
@@ -743,14 +747,6 @@ export async function runStatsReport(env, now = new Date()) {
   const slug = slugs.includes(env.STATS_TEST_SLUG) ? env.STATS_TEST_SLUG : pool[dayOfYear(now) % pool.length];
   const range = rollingRange(now, 30);
   const site = await loadSite(env, slug);
-  // Test mode shows a fresh comparison; in live mode the daily runMisasCheck has stored it.
-  if (env.REGDB) {
-    try {
-      await checkSite(env, slug, now);
-    } catch (e) {
-      console.error(`site-stats: ${slug} misas check failed:`, e?.message);
-    }
-  }
   try {
     const stats = await collectStats(env, [site], range, { diagnostics: true });
     const state = await readAuthState(env);
