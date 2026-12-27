@@ -23,6 +23,16 @@ describe('misas check', () => {
     expect(decodeURIComponent(correctionMailto('', r.places[0], r.siteUrl))).toContain('aparece 18:30; lo correcto es 19:00');
   });
 
+  it('describes the weekly pattern, without dates, with both actions', () => {
+    const day = (date) => ({ date, web: ['19:00'], misas: [] });
+    const places = [{ name: 'Leitza', diffs: ['2027-01-11', '2027-01-12', '2027-01-13'].map(day) }];
+    const { html, lines } = misasSection({ places }, { email: 'horarios@misas.org' });
+    expect(lines).toContain('  - Lunes a miércoles: en tu web 19:00; en misas.org sin misa');
+    expect(html).toContain('Corregir mi calendario');
+    expect(html).toContain('mailto:horarios@misas.org');
+    expect(html).not.toContain('2027-');
+  });
+
   it('ignores a missing, failed or old file', async () => {
     serve(file, false);
     expect(await loadCheck(env, 'x', now)).toBeNull();
