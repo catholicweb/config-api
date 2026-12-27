@@ -47,11 +47,12 @@ export function correctionMailto(to, place, siteUrl) {
   const body = [
     'Buenos días:',
     '',
-    `El horario semanal de ${what} de ${place.name}${place.address ? `, ${place.address}` : ''}${place.misasUri ? ` (ref. ${place.misasUri})` : ''} no está actualizado.`,
+    `El horario semanal de ${what} de ${place.name} no está actualizado.`,
+    ...(place.misasUri ? [`https://misas.org/p/${encodeURIComponent(place.misasUri)}`] : []),
     '',
     ...groupDiffs(place.diffs).map((g) => `${g.label}: aparece ${g.misas}; lo correcto es ${g.web}`),
     '',
-    `Más información: ${siteUrl}`,
+    `Más información: ${siteUrl}${place.page || ''}`,
     '',
     'Un saludo,',
   ].join('\r\n');
