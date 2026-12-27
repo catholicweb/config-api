@@ -12,7 +12,7 @@ export function correctionMailto(to, place, siteUrl) {
   const body = [
     'Buenos días:',
     '',
-    `El horario de ${place.name}${place.address ? `, ${place.address}` : ''} (id ${place.misasId}), no está actualizado.`,
+    `El horario de ${place.name}${place.address ? `, ${place.address}` : ''}${place.misasUri ? ` (ref. ${place.misasUri})` : ''}, no está actualizado.`,
     '',
     ...place.diffs.map((d) => `${dayName(d.date)}: aparece ${times(d.misas)}; lo correcto es ${times(d.web)}`),
     '',

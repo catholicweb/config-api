@@ -8,6 +8,7 @@ import { handleRegister, listRegistrations, registrationEditLink, purgeRegistrat
 import { handleSubscription } from './registration-notify.js';
 import { guardRequest } from './guards.js';
 import { runStatsReport, runStatsMaintenance } from './site-stats.js';
+import { handleMisas } from './misas-proxy.js';
 
 // Decode each path segment like index.js does (a decoded segment may not contain '/').
 function decodeSegments(pathname) {
@@ -59,6 +60,9 @@ export default {
         }
       }
     }
+
+    // misas.org pass-through for the editor (src/misas-proxy.js).
+    if (m === 'GET' && p.startsWith('/misas/')) return handleMisas(url);
 
     const mcpPath = p === '/mcp' || p === '/oauth/authorize' || p === '/oauth/confirm' || p === '/oauth/token' ||
       p === '/oauth/register' || p.startsWith('/.well-known/oauth-');
