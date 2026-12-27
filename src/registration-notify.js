@@ -23,6 +23,7 @@
  * site is dropped instead of being notified.
  */
 import { readAuthState, bearerToken, sha256Hex, normalizeEmail } from './index.js';
+import { findSession } from './sessions.js';
 import { siteKeys, seal, open, emailDigest, esc, sendRegistrationEmail, db } from './registration.js';
 import { ensureSchema } from './registration-capacity.js';
 
@@ -54,8 +55,7 @@ export function resetSubscriberTableCache() {
 async function callerEmail(env, request) {
   const token = bearerToken(request);
   if (!token) return null;
-  const state = await readAuthState(env);
-  return state?.tokens?.[await sha256Hex(token)]?.email ?? null;
+  return (await findSession(env, token))?.email ?? null;
 }
 
 const subId = (mac) => `sub:${mac}`;

@@ -80,7 +80,7 @@ async function makeAdminEnv(r2, adminToken = ADMIN_TOKEN) {
 
 // Seed the credential row (AUTHDB) with a given state
 async function seedAuth(r2, env, state) {
-  seedAuthBlob(env, JSON.stringify(await encryptState(env, state)));
+  await r2.seedAuth(env, state);
 }
 
 // Create a full auth state with one email+editor grant
@@ -296,7 +296,7 @@ describe('pruneAuthState', () => {
     expect(Object.keys(state.magic)).toEqual(['hash2']);
   });
 
-  it('removes tokens whose email is no longer in the grant list', () => {
+  it('drops every legacy token (sessions moved to their own table)', () => {
     const state = {
       emails: { 'a@b.com': ['site1'] },
       tokens: {
@@ -306,20 +306,7 @@ describe('pruneAuthState', () => {
       magic: {},
     };
     pruneAuthState(state);
-    expect(state.tokens['hash1']).toBeDefined();
-    expect(state.tokens['hash2']).toBeUndefined();
-  });
-
-  it('keeps email-less defensive tokens (email: null)', () => {
-    const state = {
-      emails: {},
-      tokens: {
-        'hash1': { slug: 'site1', email: null }, // defensive
-      },
-      magic: {},
-    };
-    pruneAuthState(state);
-    expect(state.tokens['hash1']).toBeDefined();
+    expect(state.tokens).toEqual({});
   });
 
   it('does not modify non-expired magic codes', () => {
@@ -429,7 +416,7 @@ describe('authorize (editor gate for slug)', () => {
     expect(result.error).toBe('email not authorized for this slug');
   });
 
-  it('returns ok:true for email-less defensive token on its own slug', async () => {
+  it('refuses a token with no email, even on its own slug', async () => {
     const r2 = new MockR2();
     const env = { CONTENT: r2, AUTHDB: makeD1(AUTH_SQL), AUTH_KEY: makeAuthKey() };
     const token = generateToken();
@@ -444,7 +431,7 @@ describe('authorize (editor gate for slug)', () => {
     const result = await authorize(env, 'myslug', req);
     expect(result.ok).toBe(false);
     expect(result.status).toBe(403);
-    expect(result.error).toBe('editor token requires bound email');
+    expect(result.error).toBe('token not valid');
   });
 
   it('returns 403 for email-less defensive token on a different slug', async () => {
@@ -461,7 +448,7 @@ describe('authorize (editor gate for slug)', () => {
     const result = await authorize(env, 'other-slug', req);
     expect(result.ok).toBe(false);
     expect(result.status).toBe(403);
-    expect(result.error).toBe('editor token requires bound email');
+    expect(result.error).toBe('token not valid');
   });
 
   it('returns 503 when auth state is unavailable (corrupt stored blob)', async () => {
