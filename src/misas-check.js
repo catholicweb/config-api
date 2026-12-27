@@ -11,7 +11,7 @@ export function diffCheck(check) {
   const places = (check.places || []).map((p) => ({
     name: p.name,
     address: p.address,
-    misasId: p.misasId,
+    misasUri: p.misasUri,
     diffs: check.week
       .map((date) => ({ date, web: p.web?.[date] || [], misas: p.misas?.[date] || [] }))
       .filter((d) => d.web.join() !== d.misas.join()),
