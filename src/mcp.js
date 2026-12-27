@@ -3,7 +3,8 @@
 // writes are forwarded to the existing PATCH /sites/:slug/config.json handler
 // (so auto-build, YouTube sync, etc. behave exactly as for the editor).
 import { applyPatch } from './patch.js';
-import { readAuthState, sha256Hex, bearerToken } from './index.js';
+import { readAuthState, bearerToken } from './index.js';
+import { findSession } from './sessions.js';
 import { validate, newErrors, resolveNode, fillIds, drill, outline, isObj } from './mcp-schema.js';
 import { EXTRA_TOOLS, callExtraTool } from './mcp-tools.js';
 
@@ -254,8 +255,8 @@ export async function handleMcp(request, env, execCtx, forward) {
   if (!token) return unauthorized('missing bearer token');
   const state = await readAuthState(env);
   if (!state) return Response.json({ error: 'auth state unavailable' }, { status: 503, headers: CORS });
-  const entry = state.tokens[await sha256Hex(token)];
-  if (!entry || entry.email == null) return unauthorized('invalid token');
+  const entry = await findSession(env, token);
+  if (!entry) return unauthorized('invalid token');
   const identity = { email: entry.email, slugs: (state.emails[entry.email] || []).filter(Boolean) };
 
   let body;

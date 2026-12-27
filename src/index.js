@@ -24,6 +24,10 @@
 // (could be regarded as a part of the same inter-dependency contract):
 // applyPatch applies the editor's diff ops onto the stored doc.
 import { applyPatch } from './patch.js';
+import {
+  createSession, findSession, rotateSession, deleteSession, revokeSessions,
+  generateLoginCode, saveLoginCode, useLoginCode, dropLoginCode,
+} from './sessions.js';
 import { ensureBeacons } from './web-analytics.js';
 import { loadAuthBlob, saveAuthBlob, AuthConflictError } from './auth-store.js';
 import { scheduled as sendNotificationsCron, getGoogleAccessToken } from './notifications.js';
@@ -214,6 +218,19 @@ export default {
     // for an editor token. No auth beyond possession of the code.
     if (segments.length === 2 && segments[0] === 'auth' && segments[1] === 'magic' && method === 'POST') {
       return exchangeMagic(env, request);
+    }
+
+    // POST /auth/code — the 6-digit code from the same email, typed by hand.
+    if (segments.length === 2 && segments[0] === 'auth' && segments[1] === 'code' && method === 'POST') {
+      return exchangeLoginCode(env, request);
+    }
+
+    // POST /auth/refresh and /auth/logout — rotate or end the bearer session.
+    if (segments.length === 2 && segments[0] === 'auth' && segments[1] === 'refresh' && method === 'POST') {
+      return refreshSession(env, request);
+    }
+    if (segments.length === 2 && segments[0] === 'auth' && segments[1] === 'logout' && method === 'POST') {
+      return logoutSession(env, request);
     }
 
     // POST /auth/request — email a magic login link to every site the address
@@ -738,9 +755,9 @@ export function pruneAuthState(state) {
   for (const [hash, code] of Object.entries(state.magic)) {
     if (code && typeof code.exp === 'number' && code.exp < now) delete state.magic[hash];
   }
-  for (const [hash, entry] of Object.entries(state.tokens)) {
-    if (entry && entry.email != null && !state.emails[entry.email]) delete state.tokens[hash];
-  }
+  // Sessions live in the sessions table (src/sessions.js); the never-expiring
+  // tokens that used to be here are no longer accepted, so drop them.
+  for (const hash of Object.keys(state.tokens || {})) delete state.tokens[hash];
   // MCP clients registered before the oauth_clients table: drop expired or oversized ones.
   for (const [id, client] of Object.entries(state.clients || {})) {
     if (client.exp < now || client.r?.some((u) => u.length > 500)) delete state.clients[id];
@@ -837,8 +854,8 @@ async function writeJsonMap(env, key, map) {
 }
 
 /**
- * Authorize an editor request for `slug`. The bearer token is SHA-256 hashed and
- * looked up directly in the single encrypted state (`state.tokens[sha256(token)]`).
+ * Authorize an editor request for `slug`. The bearer token is looked up by hash
+ * in the sessions table (src/sessions.js).
  * The token is valid for a `slug` when the email it is bound to is granted on that
  * slug (`emails[email].includes(slug)`) — one token covers every slug the email can
  * edit (multisession). (A token with `email: null`, retained as a defensive
@@ -852,16 +869,12 @@ export async function authorize(env, slug, request) {
   const token = bearerToken(request);
   if (!token) return { ok: false, status: 401, error: 'missing bearer token' };
 
-  const tokenHash = await sha256Hex(token);
   const state = await readAuthState(env);
   if (!state) return { ok: false, status: 503, error: 'auth state unavailable' };
 
-  const entry = state.tokens[tokenHash];
+  const entry = await findSession(env, token);
   if (!entry) {
     return { ok: false, status: 403, error: 'token not valid' };
-  }
-  if (entry.email == null) {
-    return { ok: false, status: 403, error: 'editor token requires bound email' };
   }
 
   // Multisession: an email-bound token authorizes every slug the email is granted
@@ -907,12 +920,11 @@ export async function authorizeAdminOrEditorAny(env, request) {
   const token = bearerToken(request);
   if (!token) return { ok: false, status: 401, error: 'missing bearer token' };
 
-  const tokenHash = await sha256Hex(token);
   const state = await readAuthState(env);
   if (!state) return { ok: false, status: 503, error: 'auth state unavailable' };
 
-  const entry = state.tokens[tokenHash];
-  if (!entry || entry.email == null) {
+  const entry = await findSession(env, token);
+  if (!entry) {
     return { ok: false, status: 403, error: 'admin token or valid editor token required' };
   }
   const slugs = state.emails[entry.email] || [];
@@ -927,18 +939,14 @@ async function whoami(env, request) {
   const token = bearerToken(request);
   if (!token) return Response.json({ error: 'missing bearer token' }, { status: 401 });
 
-  const tokenHash = await sha256Hex(token);
   const state = await readAuthState(env);
   if (!state) return Response.json({ error: 'auth state unavailable' }, { status: 503 });
 
-  const entry = state.tokens[tokenHash];
+  const entry = await findSession(env, token);
   if (!entry) return Response.json({ error: 'invalid token' }, { status: 403 });
 
   // Multisession identity: the editor needs the full roster of slugs its email can
   // edit to render the site switcher. `slug` stays for backward compatibility.
-  if (entry.email == null) {
-    return new Response('invalid token', { status: 403 });
-  }
   const slugs = (state.emails[entry.email] || []).filter(Boolean);
   return Response.json({ slug: entry.slug, email: entry.email, slugs });
 }
@@ -1783,14 +1791,12 @@ async function deleteSite(ctx, env, slug) {
       state.emails[email] = slugs.filter((s) => s !== slug);
       if (state.emails[email].length === 0) delete state.emails[email];
     }
-    for (const [hash, entry] of Object.entries(state.tokens)) {
-      if (entry.slug === slug) delete state.tokens[hash];
-    }
     for (const [hash, code] of Object.entries(state.magic)) {
       if (code.slug === slug) delete state.magic[hash];
     }
   });
   if (!mres.ok) return Response.json({ error: mres.error }, { status: 503 });
+  await revokeSessions(env, { slug });
 
   // 5. Update slugs.json incrementally
   await updateSlugsJson(env, { remove: slug });
@@ -1825,10 +1831,11 @@ async function issueMagicLink(env, slugs, email) {
   const code = generateToken();
   const codeHash = await sha256Hex(code);
   const exp = Date.now() + MAGIC_TTL_MS;
+  const otp = generateLoginCode();
 
   // Send the email first, then record the code. A crash between the two leaves a
   // dead link rather than a stuck pending code; the caller is otherwise retryable.
-  const sent = await sendMagicLinkEmail(env, email, slugs, code);
+  const sent = await sendMagicLinkEmail(env, email, slugs, code, otp);
   if (!sent.ok) {
     return { ok: false, status: 502, error: `failed to send magic-link email: ${sent.error}` };
   }
@@ -1838,6 +1845,7 @@ async function issueMagicLink(env, slugs, email) {
   state.magic[codeHash] = { slug: slugs[0], email: normalizeEmail(email), exp };
   const res = await writeAuthState(env, state);
   if (!res.ok) return { ok: false, status: 503, error: res.error };
+  await saveLoginCode(env, { email: normalizeEmail(email), code: otp, magicHash: codeHash, expiresAt: exp });
   return { ok: true };
 }
 
@@ -1960,9 +1968,7 @@ async function removeEditor(env, request, slug) {
   state.emails[email] = state.emails[email].filter((s) => s !== slug);
   if (state.emails[email].length === 0) delete state.emails[email];
   // Revoke every token of this slug that is bound to this email.
-  for (const [hash, e] of Object.entries(state.tokens)) {
-    if (e.slug === slug && e.email === email) delete state.tokens[hash];
-  }
+  await revokeSessions(env, { email, slug });
   const res = await writeAuthState(env, state);
   if (!res.ok) return Response.json({ error: res.error }, { status: 503 });
   return Response.json({ ok: true, slug, email }, { status: 200 });
@@ -2003,12 +2009,10 @@ async function updateEditor(env, request, slug) {
   if (!toList.includes(slug)) toList.push(slug);
   state.emails[to] = toList;
 
-  // Revoke, never rebind: the new address has to prove it owns the mailbox.
-  for (const [hash, e] of Object.entries(state.tokens)) {
-    if (e.slug === slug && e.email === from) delete state.tokens[hash];
-  }
   const res = await writeAuthState(env, state);
   if (!res.ok) return Response.json({ error: res.error }, { status: 503 });
+  // Revoke, never rebind: the new address has to prove it owns the mailbox.
+  await revokeSessions(env, { email: from, slug });
   const issued = await issueMagicLink(env, [slug], to);
   if (!issued.ok) console.error(`updateEditor: login link for ${slug} not sent: ${issued.error}`);
   return Response.json({ ok: true, slug, from, to, sent: issued.ok }, { status: 200 });
@@ -2022,7 +2026,7 @@ async function updateEditor(env, request, slug) {
  *
  * Sends both a plain-text and an HTML body (multipart) in Spanish.
  */
-async function sendMagicLinkEmail(env, email, slugs, code) {
+async function sendMagicLinkEmail(env, email, slugs, code, otp) {
   const apiKey = env.RESEND_API_KEY;
   if (!apiKey) return { ok: false, error: 'RESEND_API_KEY not configured' };
 
@@ -2043,6 +2047,7 @@ async function sendMagicLinkEmail(env, email, slugs, code) {
   const text = `¡Hola! Qué alegría tener tu parroquia en internet.\n\n`
     + `Tu${slugs.length === 1 ? ' sitio' : 's sitios'}:\n${textSlugs}\n\n`
     + `Pulsa este enlace para entrar en el editor (válido durante unos minutos y de un solo uso):\n\n${link}\n\n`
+    + `O escribe este código en el editor: ${otp}\n\n`
     + `Si no solicitaste este enlace puedes ignorar este correo.`;
 
   // HTML body: warm, brief, welcoming. Inline CSS only (email-safe).
@@ -2067,6 +2072,10 @@ async function sendMagicLinkEmail(env, email, slugs, code) {
         <table cellpadding="0" cellspacing="0"><tr><td style="background:#0066cc;border-radius:6px;">
           <a href="${link}" style="display:inline-block;padding:12px 24px;color:#fff;text-decoration:none;font-size:16px;font-weight:bold;">Entrar en el editor</a>
         </td></tr></table>
+        <p style="margin:24px 0 8px;color:#444;font-size:16px;line-height:1.5;">
+          ¿Usas el editor en otro navegador o como aplicación? Escribe allí este código:
+        </p>
+        <p style="margin:0;color:#1a1a1a;font-size:28px;font-weight:bold;letter-spacing:6px;">${otp}</p>
         <p style="margin:24px 0 0;color:#888;font-size:13px;">
           Si no solicitaste este enlace, puedes ignorar este correo.
         </p>
@@ -2145,22 +2154,61 @@ async function exchangeMagic(env, request) {
   const slug = record.slug;
   const email = record.email == null ? null : record.email;
 
-  // Consume the code first so it cannot be reused, then mint the editor token.
+  if (email == null) return Response.json({ error: 'invalid or already-used magic code' }, { status: 404 });
+
+  // Consume the code first so it cannot be reused, then mint the session.
   delete state.magic[codeHash];
-
-  const token = generateToken();
-  const tokenHash = await sha256Hex(token);
-  state.tokens[tokenHash] = { slug, email };
-
   const res = await writeAuthState(env, state);
   if (!res.ok) return Response.json({ error: res.error }, { status: 503 });
+  await dropLoginCode(env, codeHash);
+  const token = await createSession(env, { email, slug });
 
   // Grant list at redemption time, so the client can render the site switcher
   // before ever calling /whoami. If the email was revoked from `slug` between
   // send and redemption, `slugs` may already omit it — the client re-targets.
-  const slugs = email == null ? [slug] : (state.emails[email] || []).filter(Boolean);
+  const slugs = (state.emails[email] || []).filter(Boolean);
 
   return Response.json({ ok: true, slug, token, email, slugs }, { status: 200 });
+}
+
+// POST /auth/code {email, code} — same result as /auth/magic.
+async function exchangeLoginCode(env, request) {
+  const body = await readJsonBody(request);
+  if (!body.ok) return Response.json({ error: body.error }, { status: 400 });
+  const { email: rawEmail, code } = body.data || {};
+  if (!validateEmail(rawEmail) || typeof code !== 'string' || !/^\d{6}$/.test(code)) {
+    return Response.json({ error: 'email and a 6-digit code are required' }, { status: 400 });
+  }
+  const email = normalizeEmail(rawEmail);
+  const invalid = () => Response.json({ error: 'invalid or expired code' }, { status: 404 });
+
+  const magicHash = await useLoginCode(env, email, code);
+  if (!magicHash) return invalid();
+  const state = await readAuthState(env);
+  if (!state) return Response.json({ error: 'auth state unavailable' }, { status: 503 });
+  const record = state.magic[magicHash];
+  const slugs = (state.emails[email] || []).filter(Boolean);
+  if (!record || slugs.length === 0) return invalid();
+
+  delete state.magic[magicHash]; // the link from the same email dies too
+  const res = await writeAuthState(env, state);
+  if (!res.ok) return Response.json({ error: res.error }, { status: 503 });
+  const slug = slugs.includes(record.slug) ? record.slug : slugs[0];
+  const token = await createSession(env, { email, slug });
+  return Response.json({ ok: true, slug, token, email, slugs }, { status: 200 });
+}
+
+// POST /auth/refresh — { token } holds a replacement, or null if none is due.
+async function refreshSession(env, request) {
+  const session = await findSession(env, bearerToken(request));
+  if (!session) return Response.json({ error: 'invalid token' }, { status: 403 });
+  return Response.json({ ok: true, token: await rotateSession(env, session) });
+}
+
+async function logoutSession(env, request) {
+  const session = await findSession(env, bearerToken(request));
+  if (session) await deleteSession(env, session.hash);
+  return Response.json({ ok: true });
 }
 
 // ---------------------------------------------------------------------------

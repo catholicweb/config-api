@@ -12,6 +12,7 @@ import {
   readAuthState, writeAuthState, sha256Hex, generateToken, readJsonBody, validateEmail,
   normalizeEmail, base64ToBytes, bytesToBase64, timingSafeEqual, MAGIC_TTL_MS,
 } from './index.js';
+import { createSession } from './sessions.js';
 
 const CODE_TTL_MS = 60 * 1000;
 const REQ_TTL_MS = 30 * 60 * 1000;
@@ -325,10 +326,9 @@ export async function token(env, request) {
   const slugs = (state.emails[rec.email] || []).filter(Boolean);
   if (slugs.length === 0) return fail('this email no longer has access to any site');
 
-  const accessToken = generateToken();
-  state.tokens[await sha256Hex(accessToken)] = { slug: slugs[0], email: rec.email, via: 'mcp', client: rec.cid };
   const w = await writeAuthState(env, state);
   if (!w.ok) return oauthError('server_error', w.error, 503);
+  const accessToken = await createSession(env, { email: rec.email, slug: slugs[0], via: 'mcp', client: rec.cid });
   return json({ access_token: accessToken, token_type: 'Bearer', scope: 'config' });
 }
 
