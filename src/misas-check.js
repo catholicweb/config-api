@@ -13,7 +13,7 @@ export function diffCheck(check) {
     .filter((d) => d.web.join() !== d.misas.join());
   // One entry per place for its Masses, and another for its adoration.
   const places = (check.places || []).flatMap((p) => {
-    const base = { name: p.name, address: p.address, misasUri: p.misasUri };
+    const base = { name: p.name, address: p.address, misasUri: p.misasUri, page: p.page };
     const masses = { ...base, diffs: differ(p) };
     return p.adoration ? [masses, { ...base, kind: 'adoration', notes: p.adoration.notes, diffs: differ(p.adoration) }] : [masses];
   });
