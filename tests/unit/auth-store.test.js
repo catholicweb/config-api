@@ -99,21 +99,21 @@ describe('concurrency: single-use codes', () => {
   it('a magic code redeemed twice concurrently mints only one token', async () => {
     const { base } = setup();
     await seed(base, {
-      emails: { 'e@x.com': ['s1'] }, tokens: {},
+      emails: { 'e@x.com': ['s1'] }, tokens: {}, oauth: {},
       magic: { code1: { slug: 's1', email: 'e@x.com', exp: Date.now() + 60_000 } },
     });
     const a = await read(base);
     const b = await read(base);
     for (const [st, tok] of [[a, 'tokA'], [b, 'tokB']]) {
       delete st.magic.code1;
-      st.tokens[tok] = { slug: 's1', email: 'e@x.com' };
+      st.oauth[tok] = { slug: 's1', email: 'e@x.com' };
     }
     await write(base, a);
     const r = await writeAuthState(base, b);
     expect(r.ok).toBe(false);
     expect(r.error).toContain('retry'); // second redeemer is refused (503 upstream)
     const final = await read(base);
-    expect(Object.keys(final.tokens)).toEqual(['tokA']);
+    expect(Object.keys(final.oauth)).toEqual(['tokA']);
   });
 
   it('pruning an already-expired code concurrently is not a conflict', () => {

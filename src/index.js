@@ -948,6 +948,7 @@ async function whoami(env, request) {
   // Multisession identity: the editor needs the full roster of slugs its email can
   // edit to render the site switcher. `slug` stays for backward compatibility.
   const slugs = (state.emails[entry.email] || []).filter(Boolean);
+  if (slugs.length === 0) return Response.json({ error: 'invalid token' }, { status: 403 });
   return Response.json({ slug: entry.slug, email: entry.email, slugs });
 }
 
@@ -1786,8 +1787,10 @@ async function deleteSite(ctx, env, slug) {
 
   // 4. Clean up auth.enc: remove slug from email grants, delete tokens and
   //    magic codes bound to slug
+  const orphaned = [];
   const mres = await mutateState(env, (state) => {
     for (const [email, slugs] of Object.entries(state.emails)) {
+      if (slugs.length && slugs.every((s) => s === slug)) orphaned.push(email);
       state.emails[email] = slugs.filter((s) => s !== slug);
       if (state.emails[email].length === 0) delete state.emails[email];
     }
@@ -1797,6 +1800,7 @@ async function deleteSite(ctx, env, slug) {
   });
   if (!mres.ok) return Response.json({ error: mres.error }, { status: 503 });
   await revokeSessions(env, { slug });
+  for (const email of orphaned) await revokeSessions(env, { email });
 
   // 5. Update slugs.json incrementally
   await updateSlugsJson(env, { remove: slug });
@@ -1968,7 +1972,7 @@ async function removeEditor(env, request, slug) {
   state.emails[email] = state.emails[email].filter((s) => s !== slug);
   if (state.emails[email].length === 0) delete state.emails[email];
   // Revoke every token of this slug that is bound to this email.
-  await revokeSessions(env, { email, slug });
+  await revokeSessions(env, { email, slug: state.emails[email] ? slug : null });
   const res = await writeAuthState(env, state);
   if (!res.ok) return Response.json({ error: res.error }, { status: 503 });
   return Response.json({ ok: true, slug, email }, { status: 200 });
@@ -2012,7 +2016,7 @@ async function updateEditor(env, request, slug) {
   const res = await writeAuthState(env, state);
   if (!res.ok) return Response.json({ error: res.error }, { status: 503 });
   // Revoke, never rebind: the new address has to prove it owns the mailbox.
-  await revokeSessions(env, { email: from, slug });
+  await revokeSessions(env, { email: from, slug: state.emails[from] ? slug : null });
   const issued = await issueMagicLink(env, [slug], to);
   if (!issued.ok) console.error(`updateEditor: login link for ${slug} not sent: ${issued.error}`);
   return Response.json({ ok: true, slug, from, to, sent: issued.ok }, { status: 200 });

@@ -231,6 +231,15 @@ export class MockR2 {
     const { encryptState } = await import('../../src/index.js');
     const blob = await encryptState(env, state);
     seedAuthBlob(env, JSON.stringify(blob));
+    // `state.tokens` is test shorthand for live sessions (sha256 -> {slug, email}).
+    const { sessionsDb, SESSION_TTL_MS } = await import('../../src/sessions.js');
+    const db = await sessionsDb(env);
+    for (const [hash, t] of Object.entries(state.tokens || {})) {
+      if (t.email == null) continue;
+      db._sqlite
+        .prepare('INSERT OR REPLACE INTO sessions (hash, email, slug, via, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(hash, t.email, t.slug, t.via ?? null, Date.now(), Date.now() + SESSION_TTL_MS);
+    }
     return blob;
   }
 

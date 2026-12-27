@@ -258,6 +258,7 @@ export async function handleMcp(request, env, execCtx, forward) {
   const entry = await findSession(env, token);
   if (!entry) return unauthorized('invalid token');
   const identity = { email: entry.email, slugs: (state.emails[entry.email] || []).filter(Boolean) };
+  if (identity.slugs.length === 0) return unauthorized('invalid token');
 
   let body;
   try { body = JSON.parse(await request.text()); } catch {
