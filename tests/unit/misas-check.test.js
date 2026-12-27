@@ -33,6 +33,11 @@ describe('misas check', () => {
     expect(html).not.toContain('2027-');
   });
 
+  it('says which weeks of the month', () => {
+    const places = [{ name: 'Oskotz', diffs: [{ date: '2027-01-16', web: [], misas: ['17:00@1'] }] }];
+    expect(misasSection({ places }, {}).lines).toContain('  - Sábados: en tu web sin misa; en misas.org 17:00 (1ª semana del mes)');
+  });
+
   it('ignores a missing, failed or old file', async () => {
     serve(file, false);
     expect(await loadCheck(env, 'x', now)).toBeNull();

@@ -3,7 +3,17 @@ import { esc } from './registration.js';
 
 const EDITOR_URL = 'https://editor.parroquia.app';
 const WEEKDAYS = ['domingos', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábados'];
-const times = (t) => t.join(', ') || 'sin misa';
+const join = (a) => (a.length > 1 ? `${a.slice(0, -1).join(', ')} y ${a.at(-1)}` : a[0]);
+
+/** "19:00@1,3" (see web-template's misasCheck.js) -> "19:00 (1ª y 3ª semana del mes)". */
+function slotText(slot) {
+  const [time, weeks] = slot.split('@');
+  if (!weeks) return time;
+  const names = weeks.split(',').map(Number).map((w) => (w === -1 ? 'última' : w < 0 ? `${-w}ª desde el final` : `${w}ª`));
+  return `${time} (${join(names)} semana del mes)`;
+}
+
+const times = (t) => t.map(slotText).join(', ') || 'sin misa';
 const ORDER = [1, 2, 3, 4, 5, 6, 0]; // Monday first
 
 /** "Lunes a viernes", "Martes y jueves": the comparison is of weekly patterns, not of dates. */
@@ -11,7 +21,7 @@ function dayLabel(weekdays) {
   const at = weekdays.map((d) => ORDER.indexOf(d)).sort((a, b) => a - b);
   const names = at.map((i) => WEEKDAYS[ORDER[i]]);
   const run = at.length > 2 && at.every((v, i) => !i || v === at[i - 1] + 1);
-  const text = run ? `${names[0]} a ${names.at(-1)}` : names.length > 1 ? `${names.slice(0, -1).join(', ')} y ${names.at(-1)}` : names[0];
+  const text = run ? `${names[0]} a ${names.at(-1)}` : join(names);
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
@@ -19,7 +29,7 @@ function dayLabel(weekdays) {
 function groupDiffs(diffs) {
   const groups = new Map();
   for (const d of diffs) {
-    const key = `${d.web.join()}|${d.misas.join()}`;
+    const key = `${d.web.join(';')}|${d.misas.join(';')}`;
     const g = groups.get(key) || { days: [], web: times(d.web), misas: times(d.misas) };
     g.days.push(new Date(d.date).getUTCDay());
     groups.set(key, g);
