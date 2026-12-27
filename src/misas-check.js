@@ -8,14 +8,15 @@ const DAY = 86400000;
 
 /** Days where the two lists of times differ, per place. */
 export function diffCheck(check) {
-  const places = (check.places || []).map((p) => ({
-    name: p.name,
-    address: p.address,
-    misasUri: p.misasUri,
-    diffs: check.week
-      .map((date) => ({ date, web: p.web?.[date] || [], misas: p.misas?.[date] || [] }))
-      .filter((d) => d.web.join() !== d.misas.join()),
-  }));
+  const differ = (times) => check.week
+    .map((date) => ({ date, web: times.web?.[date] || [], misas: times.misas?.[date] || [] }))
+    .filter((d) => d.web.join() !== d.misas.join());
+  // One entry per place for its Masses, and another for its adoration.
+  const places = (check.places || []).flatMap((p) => {
+    const base = { name: p.name, address: p.address, misasUri: p.misasUri };
+    const masses = { ...base, diffs: differ(p) };
+    return p.adoration ? [masses, { ...base, kind: 'adoration', notes: p.adoration.notes, diffs: differ(p.adoration) }] : [masses];
+  });
   return { from: check.week[0], to: check.week[check.week.length - 1], places, unmatched: check.unmatched || [] };
 }
 

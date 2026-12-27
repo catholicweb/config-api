@@ -38,6 +38,14 @@ describe('misas check', () => {
     expect(misasSection({ places }, {}).lines).toContain('  - Sábados: en tu web sin misa; en misas.org 17:00 (1ª semana del mes)');
   });
 
+  it('reports adoration on its own', async () => {
+    const adoration = { web: {}, misas: { '2027-01-11': ['20:15'] }, notes: ['En invierno'] };
+    serve({ ...file, places: [{ ...file.places[0], adoration }] });
+    const { lines } = misasSection(await loadCheck(env, 'x', now), {});
+    expect(lines).toContain('Leitza (adoración)');
+    expect(lines).toContain('  - misas.org anota: En invierno');
+  });
+
   it('ignores a missing, failed or old file', async () => {
     serve(file, false);
     expect(await loadCheck(env, 'x', now)).toBeNull();

@@ -9,7 +9,9 @@
 const API = 'https://misas.org/api';
 const RADIUS_M = 25000;
 const SEARCH_FIELDS = ['id', 'name', 'uri', 'addr', 'loc', 'prov', 'zip', 'lat', 'long', 'pic'];
-const PARISH_FIELDS = ['uri', 'name', 'address', 'telephone', 'email', 'web', 'facebook', 'youtube', 'instagram', 'twitter', 'periods'];
+// `feasts.masses` (times on Holy Week and other feasts) is passed on but not used yet. Future
+// job: compare it with the site's events on those days.
+const PARISH_FIELDS = ['uri', 'name', 'address', 'telephone', 'email', 'web', 'facebook', 'youtube', 'instagram', 'twitter', 'periods', 'adorations', 'adorations_comment', 'feasts'];
 
 const pick = (obj, keys) => Object.fromEntries(keys.map((k) => [k, obj?.[k] ?? null]));
 const fail = (error, status) => Response.json({ error }, { status });
