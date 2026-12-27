@@ -23,6 +23,29 @@ describe('misas check', () => {
     expect(decodeURIComponent(correctionMailto('', r.places[0], r.siteUrl))).toContain('aparece 18:30; lo correcto es 19:00');
   });
 
+  it('describes the weekly pattern, without dates, with both actions', () => {
+    const day = (date) => ({ date, web: ['19:00'], misas: [] });
+    const places = [{ name: 'Leitza', diffs: ['2027-01-11', '2027-01-12', '2027-01-13'].map(day) }];
+    const { html, lines } = misasSection({ places }, { email: 'horarios@misas.org' });
+    expect(lines).toContain('  - Lunes a miércoles: en tu web 19:00; en misas.org sin misa');
+    expect(html).toContain('Corregir mi calendario');
+    expect(html).toContain('mailto:horarios@misas.org');
+    expect(html).not.toContain('2027-');
+  });
+
+  it('says which weeks of the month', () => {
+    const places = [{ name: 'Oskotz', diffs: [{ date: '2027-01-16', web: [], misas: ['17:00@1'] }] }];
+    expect(misasSection({ places }, {}).lines).toContain('  - Sábados: en tu web sin misa; en misas.org 17:00 (1ª semana del mes)');
+  });
+
+  it('reports adoration on its own', async () => {
+    const adoration = { web: {}, misas: { '2027-01-11': ['20:15'] }, notes: ['En invierno'] };
+    serve({ ...file, places: [{ ...file.places[0], adoration }] });
+    const { lines } = misasSection(await loadCheck(env, 'x', now), {});
+    expect(lines).toContain('Leitza (adoración)');
+    expect(lines).toContain('  - misas.org anota: En invierno');
+  });
+
   it('ignores a missing, failed or old file', async () => {
     serve(file, false);
     expect(await loadCheck(env, 'x', now)).toBeNull();
