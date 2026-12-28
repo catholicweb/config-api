@@ -41,7 +41,7 @@ export default {
       const isRegList = m === 'GET' && /^\/sites\/[^/]+\/registrations\/?$/.test(p);
       const isRegSub = ['GET', 'PUT', 'DELETE'].includes(m) && /^\/sites\/[^/]+\/registrations\/subscription\/?$/.test(p);
       const isRegLink = m === 'GET' && /^\/sites\/[^/]+\/registrations\/[^/]+\/edit-link\/?$/.test(p);
-      const isGoogle = m === 'GET' && /^\/sites\/[^/]+\/google\/(find|place)\/?$/.test(p);
+      const isGoogle = m === 'GET' && /^\/sites\/[^/]+\/google\/(find|place|resolve)\/?$/.test(p);
       if (isRegister || isRegList || isRegSub || isRegLink || isGoogle) {
         try {
           const segments = decodeSegments(p);
