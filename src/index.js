@@ -24,6 +24,7 @@
 // (could be regarded as a part of the same inter-dependency contract):
 // applyPatch applies the editor's diff ops onto the stored doc.
 import { applyPatch } from './patch.js';
+import { syncEventbrite, eventbriteEnabled } from './eventbrite.js';
 import {
   createSession, findSession, rotateSession, deleteSession, revokeSessions,
   generateLoginCode, saveLoginCode, useLoginCode, dropLoginCode,
@@ -1327,6 +1328,11 @@ async function updateSlugsJson(env, { add, remove } = {}) {
   await writeJsonMap(env, 'slugs.json', { slugs });
 }
 
+// Bring Eventbrite in line with the saved config.json (best-effort, src/eventbrite.js).
+function queueEventbrite(ctx, env, slug) {
+  if (ctx?.waitUntil && eventbriteEnabled(env)) ctx.waitUntil(syncEventbrite(env, slug));
+}
+
 // Remove a site's registration data (personal data) from REGDB.
 async function deleteSiteRegistrations(env, slug) {
   if (!env.REGDB) return;
@@ -1804,6 +1810,7 @@ async function deleteSite(ctx, env, slug) {
 
   // 5. Update slugs.json incrementally
   await updateSlugsJson(env, { remove: slug });
+  queueEventbrite(ctx, env, slug); // config.json is gone: unpublishes the site's listings
 
   // 6. Return 200 with result
   return Response.json({
@@ -2425,6 +2432,7 @@ async function putFile(ctx, env, slug, token, request) {
   // failed by a dispatch problem).
   if (token === 'config.json' && ctx?.waitUntil) {
     ctx.waitUntil(githubDispatch(env, slug));
+    queueEventbrite(ctx, env, slug);
   }
   // `url` is the absolute public URL of the stored file, so a client that just
   // uploaded media can use it directly as the field value. A config.json write also
@@ -2485,6 +2493,7 @@ async function patchConfigFile(ctx, env, slug, request) {
     if (version === null) continue; // someone saved in between: re-read and re-apply
     // Auto-build: same as a config.json PUT (best-effort, fire-and-forget).
     if (ctx?.waitUntil) ctx.waitUntil(githubDispatch(env, slug));
+    queueEventbrite(ctx, env, slug);
     return Response.json({ ok: true, slug, key, data, skipped, version }, { status: 200 });
   }
   // Persistent contention. Nothing was written; the editor keeps its baseline and
@@ -2605,6 +2614,7 @@ async function rollbackConfig(ctx, env, slug, id) {
   const version = await writeConfig(env, slug, text);
   // Auto-build, like any other config.json write (best-effort, fire-and-forget).
   if (ctx?.waitUntil) ctx.waitUntil(githubDispatch(env, slug));
+  queueEventbrite(ctx, env, slug);
   return Response.json({ ok: true, slug, restored: id, version, data: doc }, { status: 200 });
 }
 

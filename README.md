@@ -519,6 +519,29 @@ All take `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ZONE_ID` from the environment, wit
   `--list` first.
 - `node set-page-rules.mjs --clear` — delete all legacy Page Rules.
 
+## Eventbrite
+
+After every `config.json` save (`PUT`, `PATCH`, rollback), events whose `eventbrite` switch is
+on (their own, or their event type's default) are published under one Eventbrite organization,
+with one organizer profile per site (`src/eventbrite.js`). Later changes update the listing;
+switching it off or deleting the event unpublishes it.
+
+- One listing per date and time, lasting 1 hour, with a free ticket (100 places).
+- Skipped: repeating events, sign-up forms with `registrationMax`, and events without a future
+  date, a time, a location or a title.
+- Eventbrite refuses to unpublish an event that has orders: cancel it by hand there.
+- A failed call is logged and retried on the site's next save.
+- A cloned site keeps the switches, so its first save publishes its own copies.
+
+The feature is off unless both are set:
+
+```bash
+npx wrangler secret put EVENTBRITE_TOKEN    # private token of the account
+npx wrangler secret put EVENTBRITE_ORG_ID   # id of the organization
+```
+
+Its D1 tables (in `REGDB`) are created on first use.
+
 ## Deploy & secrets
 
 ```bash
