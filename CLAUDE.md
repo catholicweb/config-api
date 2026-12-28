@@ -18,8 +18,11 @@ monorepo; see the parent `../CLAUDE.md` for the cross-repo sync rules.
 
 ## Commands
 
-There is no build step, no test suite, and no lint script — the worker runs
-directly from source.
+There is no build step and no lint script — the worker runs directly from
+source. Tests run with `npm test`.
+
+`src/utils.js` is a copy of `web-template/docs/.vitepress/utils.js`. The parity
+test only **warns** when they differ: read the test output and tell the user.
 
 ```bash
 # Local development — runs the worker against a local R2 store under .wrangler/

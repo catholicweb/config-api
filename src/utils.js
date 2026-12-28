@@ -753,6 +753,13 @@ export function getCode(lang) {
 }
 
 
+// The old editable "Plantilla ..." pages. Page content is generated now (generatedPages.js);
+// sites may still carry them, so they are never emitted.
+export const isTemplatePage = (p) => /^Plantilla (templos|pueblos|eventos)$/.test(p?.protected ?? "");
+
+// True when the site's nav style already shows the page's events in the header.
+export const hasHeaderEvents = (theme) => theme?.navStyle == "47herri" || (Array.isArray(theme?.navStyle) && theme.navStyle.includes("showEvents"));
+
 export function oklchToHex(l, c, h) {
   // Convert OKLCH to OKLAB
   const hRad = (h * Math.PI) / 180;
