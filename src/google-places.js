@@ -5,6 +5,7 @@
  *
  *   GET /sites/:slug/google/find?name=&lat=&lon=[&names=1]  places of that name within ~150 m
  *   GET /sites/:slug/google/place?id=                       contact details of one place
+ *   GET /sites/:slug/google/resolve?url=                    full URL behind a Maps share link
  */
 const API = 'https://places.googleapis.com/v1';
 const DETAILS = 'id,displayName,formattedAddress,location,nationalPhoneNumber,websiteUri,googleMapsUri';
@@ -22,7 +23,32 @@ async function google(env, path, mask, body) {
   return res.json();
 }
 
+const SHORT = new Set(['maps.app.goo.gl', 'goo.gl']);
+const MAPS = /^(www\.|maps\.)?google\.(com?\.)?[a-z]{2,3}$/;
+
+/** Follows a share link to its Google Maps URL, or null. Only the short hosts are ever requested. */
+export async function resolveMapsLink(link, fetcher = fetch) {
+  let url;
+  try { url = new URL(link); } catch { return null; }
+  for (let hop = 0; hop < 5; hop++) {
+    if (url.protocol !== 'https:' || !SHORT.has(url.hostname)) return null;
+    const res = await fetcher(url.href, { redirect: 'manual', signal: AbortSignal.timeout(8000) });
+    const location = res.headers.get('location');
+    if (!location) return null;
+    let next = new URL(location, url);
+    // From Europe Google may put its cookie page in between.
+    if (next.hostname.startsWith('consent.google.')) next = new URL(next.searchParams.get('continue') || next.href);
+    if (MAPS.test(next.hostname)) return next.href;
+    url = next;
+  }
+  return null;
+}
+
 export async function handleGoogle(env, url) {
+  if (url.pathname.replace(/\/$/, '').endsWith('/resolve')) {
+    const full = await resolveMapsLink(url.searchParams.get('url') || '').catch(() => null);
+    return full ? json({ url: full }) : json({ error: 'not a maps link' }, 400);
+  }
   if (!env.GOOGLE_MAPS_API_KEY) return json({ error: 'google not configured' }, 503);
   const q = url.searchParams;
   try {
