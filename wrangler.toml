@@ -51,12 +51,9 @@ workers_dev = false
 #
 # Secrets required for FCM (subscribe + send):
 #
-#   npx wrangler secret put FCM_SERVER_KEY          # Firebase Cloud Messaging server key
-#                                                   # (from Firebase Console → Project Settings → Cloud Messaging).
-#                                                   # Used by POST /api/fcm/token to subscribe browser
-#                                                   # registration tokens to per-site FCM topics, AND by the
-#                                                   # daily cron (src/notifications.js) to send topic
-#                                                   # messages for tomorrow's calendar events.
+#   npx wrangler secret put FCM_SERVICE_ACCOUNT     # Firebase service account JSON. Used by POST /api/fcm/token to
+#                                                   # subscribe browser tokens to per-site topics, by the manual
+#                                                   # notify endpoint and by the daily cron (src/notifications.js).
 #
 # Secrets required for YouTube subscriptions (PubSubHubbub):
 #
