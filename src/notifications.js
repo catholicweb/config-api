@@ -72,19 +72,25 @@ function isTomorrow(date) {
   return new Date(date).toDateString() === tomorrow.toDateString();
 }
 
-function tomorrow_str() {
-  const now = new Date();
-  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-  const basqueDays = [
-    "Igandean", // Domingo
-    "Astelehenean", // Lunes
-    "Asteartean", // Martes
-    "Asteazkenean", // Miércoles
-    "Ostegunean", // Jueves
-    "Ostiralean", // Viernes
-    "Larunbatean", // Sábado
-  ];
-  return "(" + basqueDays[tomorrow.getDay()] + " " + tomorrow.getDate() + ")";
+// Basque needs the inessive ("on Tuesday"), which Intl does not give.
+const BASQUE_DAYS = ["Igandean", "Astelehenean", "Asteartean", "Asteazkenean", "Ostegunean", "Ostiralean", "Larunbatean"];
+
+// "(martes 29)" in the site's default language. Languages are "Name:code" or "Name".
+function tomorrowLabel(languages) {
+  const lang = languages?.[0] || "";
+  const code = lang.split(":")[1] || lang.slice(0, 2).toLowerCase() || "es";
+  const date = new Date();
+  date.setDate(date.getDate() + 1);
+  let day;
+  if (code === "eu") day = BASQUE_DAYS[date.getDay()];
+  else {
+    try {
+      day = new Intl.DateTimeFormat(code, { weekday: "long" }).format(date);
+    } catch {
+      day = new Intl.DateTimeFormat("es", { weekday: "long" }).format(date);
+    }
+  }
+  return `(${day} ${date.getDate()})`;
 }
 
 // --- Main entry point ---
@@ -159,25 +165,34 @@ async function sendNotificationsForSite(env, projectId, accessToken, slug) {
   } catch (e) {
     console.error(`notifications: ${slug} config.json read error:`, e.message);
   }
-  const fullSiteUrl = config.dev?.siteurl || siteUrl;
+  const rawUrl = String(config.dev?.siteurl || siteUrl).trim().replace(/\/+$/, "");
+  const fullSiteUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+  const when = tomorrowLabel(config.languages);
 
   const fcmEndpoint = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
 
   // 4. Send FCM topic messages via FCM HTTP v1 API
   for (const title in grouped) {
-    let body = "";
+    const lines = [];
     let image = "";
     for (const times in grouped[title]) {
-      body += times + " - " + Object.keys(grouped[title][times]).join(", ") + "\n";
-      if (!image) image = Object.values(grouped[title][times])?.[0]?.images;
+      const byLocation = grouped[title][times];
+      const places = Object.keys(byLocation).filter(Boolean).join(", ");
+      const line = [times, places].filter(Boolean).join(" - ");
+      if (line) lines.push(line);
+      // Images are the last grouping level, so they are the keys under each location.
+      image ||= Object.values(byLocation).flatMap(Object.keys).find(Boolean) || "";
     }
+    const body = lines.join("\n");
+    // The event's own page when it has one, else its anchor on the home page.
+    const link = filtered.find((e) => e.title === title && e.link)?.link || "/#" + slugify(title);
     console.log(`notifications: ${slug} ${title} ${body} ${image}`);
 
     const message = {
       message: {
         topic: slug,
         notification: {
-          title: title + " " + tomorrow_str(),
+          title: `${title} ${when}`,
           body: body,
         },
         webpush: {
@@ -185,9 +200,9 @@ async function sendNotificationsForSite(env, projectId, accessToken, slug) {
           notification: {
             icon: image || "/icon-192.png",
             badge: "/icon-192.png",
-            data: { url: "/#" + slugify(title) },
+            data: { url: link },
           },
-          fcm_options: { link: fullSiteUrl + "/#" + slugify(title) },
+          fcm_options: { link: new URL(link, fullSiteUrl).href },
         },
       },
     };

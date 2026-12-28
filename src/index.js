@@ -2269,7 +2269,13 @@ async function subscribeFcmToken(ctx, env, request) {
     });
     const resBody = await res.text();
     console.log('subscribeFcmToken: FCM v1 subscribe', site, res.status, res.ok ? 'ok' : 'failed', resBody.slice(0, 200));
-    return Response.json({ ok: res.ok, fcmStatus: res.status, fcmBody: resBody }, { status: res.ok ? 200 : 502 });
+    // batchAdd answers 200 even when a token is rejected: the error is in results[0].
+    let rejected;
+    try {
+      rejected = JSON.parse(resBody).results?.[0]?.error;
+    } catch {}
+    const ok = res.ok && !rejected;
+    return Response.json({ ok, fcmStatus: res.status, fcmBody: resBody }, { status: ok ? 200 : 502 });
   } catch (e) {
     console.error('subscribeFcmToken: FCM v1 subscribe failed:', e);
     return Response.json({ ok: false, error: 'FCM subscribe failed', detail: String(e) }, { status: 502 });
@@ -2324,7 +2330,7 @@ async function notifyTopic(env, request, slug) {
     });
     const ok = res.ok;
     console.log(`notifyTopic: ${slug} -> FCM v1 ${res.status} ${ok ? 'sent' : 'failed'}`);
-    return Response.json({ ok: true, fcmStatus: res.status, fcmSent: ok }, { status: 200 });
+    return Response.json({ ok, fcmStatus: res.status, fcmSent: ok }, { status: ok ? 200 : 502 });
   } catch (e) {
     console.error('notifyTopic: FCM send failed for', slug, e);
     return Response.json({ ok: false, error: 'FCM send failed', detail: String(e) }, { status: 502 });

@@ -56,7 +56,7 @@ the code ever disagree, **the code wins** and this README must be corrected.
 | POST   | `/sites/backfill-cache`  | `Bearer admin`  | — maintenance: re-stamp `Cache-Control` metadata onto every existing bucket object so `data.parroquia.app` caches them (idempotent) | `200 { ok, updated, skipped }` / `401/403/503` |
 | POST   | `/sites/:slug/clone`    | `Bearer admin`  | body `{ "targetSlug": "<slug>" }` — clone all content (files, email grants, config.json media URL rewriting) from an existing slug to a new slug; provisions Cloudflare for the target; does not modify the source | `201 { ok, sourceSlug, targetSlug, filesCopied, domainStatus }` / `400/401/403/404/409/502/503` |
 | DELETE | `/sites/:slug`          | `Bearer admin`  | — delete a site entirely: best-effort Cloudflare resource cleanup, then remove all R2 content, clean up auth.enc grants/tokens/magic, re-scan slugs.json | `200 { ok, slug, filesDeleted, cfWarnings? }` / `400/401/403/404/503` |
-| POST   | `/api/fcm/token`       | —               | body `{ "token": "<fcm-token>", "site": "<slug>" }` — subscribe the FCM registration token to the site's topic (topic = `site`). Open to all. Uses `FCM_SERVER_KEY` Worker secret, which is also used by the [daily cron](#fcm-notifications) to send topic messages for tomorrow's calendar events. | `200 { ok: true }` / `400` |
+| POST   | `/api/fcm/token`       | —               | body `{ "token": "<fcm-token>", "site": "<slug>" }` — subscribe the FCM registration token to the site's topic (topic = `site`). Open to all. Uses `FCM_SERVICE_ACCOUNT` Worker secret, which is also used by the [daily cron](#fcm-notifications) to send topic messages for tomorrow's calendar events. | `200 { ok: true }` / `400` |
 | PUT    | `/sites/:slug/:token`    | `Bearer editor | admin` | body = raw bytes, `Content-Type` optional. Writing `config.json` also triggers an automatic page build (best-effort, see [Auto-build](#auto-build)) | `200 { ok, slug, key }` / `400/401/403` |
 | PATCH  | `/sites/:slug/config.json` | `Bearer editor` | body `{ "ops": [...] }` — apply a small **diff** onto the currently stored `config.json` and return the merged doc (used by the editor for small, per-field, last-edit-wins concurrent saves; see [Patch saves](#patch-saves)). Also triggers an automatic page build | `200 { ok, slug, key, data, skipped, version }` / `400/401/403/404/500` |
 | GET    | `/sites/:slug/versions`  | `Bearer editor | admin` | `:slug` validated; optional `?limit=N` (default 200, max 1000) — newest-first history of the slug's `config.json` (see [Config versions](#config-versions)). Each entry's `url` is the public, immutable copy on the data host | `200 { slug, total, versions: [{ id, timestamp, size, url }] }` / `400/401/403` |
@@ -167,7 +167,7 @@ curl -X POST https://api.parroquia.app/api/fcm/token \
 
 #### FCM Notifications
 
-In addition to token subscription, `FCM_SERVER_KEY` powers a **daily cron** that
+In addition to token subscription, `FCM_SERVICE_ACCOUNT` powers a **daily cron** that
 sends push notifications for tomorrow's calendar events to each site's FCM
 topic (`/topics/<slug>`). The cron runs at **19:00 UTC** (see `[[triggers]]` in
 `wrangler.toml`) and works as follows:
@@ -530,7 +530,7 @@ Required secrets (set via `wrangler secret put`): `ADMIN_TOKEN_HASH`,
 `RESEND_API_KEY` (email delivery), `FROM_EMAIL` (verified sender; defaults to
 `no-reply@parroquia.app`), `AUTH_KEY` (base64 of 32 random bytes — the AES-256-GCM
 key that encrypts/decrypts `auth.enc`; generate with `openssl rand -base64 32`),
-and `FCM_SERVER_KEY` (Firebase Cloud Messaging server key — used both by
+and `FCM_SERVICE_ACCOUNT` (Firebase service account JSON — used both by
 `POST /api/fcm/token` to subscribe browser tokens to per-site topics AND by the
 daily cron (`src/notifications.js`, see [FCM Notifications](#fcm-notifications))
 to send topic messages for tomorrow's calendar events to each site's
