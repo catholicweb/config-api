@@ -43,7 +43,7 @@ export async function handleGoogle(env, url) {
     const area = { languageCode: 'es', locationRestriction: { rectangle: { low: { latitude: lat - dLat, longitude: lon - dLon }, high: { latitude: lat + dLat, longitude: lon + dLon } } } };
     if (byHand) {
       // Anything with that name, plus any church around whatever it is called. Churches first.
-      const mask = 'places.id,places.displayName,places.formattedAddress,places.types';
+      const mask = 'places.id,places.displayName,places.formattedAddress,places.types,places.location';
       const found = await Promise.all([
         google(env, '/places:searchText', mask, { ...area, textQuery: name }),
         google(env, '/places:searchText', mask, { ...area, textQuery: 'iglesia', includedType: 'church' }),
