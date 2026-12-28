@@ -41,6 +41,9 @@ export async function handleGoogle(env, url) {
     const mask = q.get('names') ? 'places.id,places.displayName,places.formattedAddress' : 'places.id';
     const data = await google(env, '/places:searchText', mask, {
       textQuery: name,
+      // Not villages, streets or businesses with the same name.
+      includedType: 'church',
+      strictTypeFiltering: true,
       languageCode: 'es',
       locationRestriction: { rectangle: { low: { latitude: lat - dLat, longitude: lon - dLon }, high: { latitude: lat + dLat, longitude: lon + dLon } } },
     });
