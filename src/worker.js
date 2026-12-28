@@ -9,6 +9,7 @@ import { handleSubscription } from './registration-notify.js';
 import { guardRequest } from './guards.js';
 import { runStatsReport, runStatsMaintenance } from './site-stats.js';
 import { handleMisas } from './misas-proxy.js';
+import { handleGoogle } from './google-places.js';
 
 // Decode each path segment like index.js does (a decoded segment may not contain '/').
 function decodeSegments(pathname) {
@@ -40,7 +41,8 @@ export default {
       const isRegList = m === 'GET' && /^\/sites\/[^/]+\/registrations\/?$/.test(p);
       const isRegSub = ['GET', 'PUT', 'DELETE'].includes(m) && /^\/sites\/[^/]+\/registrations\/subscription\/?$/.test(p);
       const isRegLink = m === 'GET' && /^\/sites\/[^/]+\/registrations\/[^/]+\/edit-link\/?$/.test(p);
-      if (isRegister || isRegList || isRegSub || isRegLink) {
+      const isGoogle = m === 'GET' && /^\/sites\/[^/]+\/google\/(find|place)\/?$/.test(p);
+      if (isRegister || isRegList || isRegSub || isRegLink || isGoogle) {
         try {
           const segments = decodeSegments(p);
           if (isRegister) {
@@ -51,6 +53,7 @@ export default {
             if (!validateSlug(slug)) return new Response('Invalid slug', { status: 400 });
             const auth = await authorizeAdminOrEditor(env, slug, request);
             if (!auth.ok) return Response.json({ error: auth.error }, { status: auth.status });
+            if (isGoogle) return await handleGoogle(env, url);
             if (isRegLink) return await registrationEditLink(env, slug, segments[3]);
             return await (isRegSub ? handleSubscription(env, slug, request) : listRegistrations(env, slug, url));
           }
