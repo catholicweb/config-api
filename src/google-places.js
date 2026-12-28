@@ -35,11 +35,24 @@ export async function handleGoogle(env, url) {
     const lat = Number(q.get('lat') || NaN);
     const lon = Number(q.get('lon') || NaN);
     if (!name || !(Math.abs(lat) < 89 && Math.abs(lon) <= 180)) return json({ error: 'bad request' }, 400);
-    const dLat = 0.00135;
+    // Picking by hand looks further (~2 km) than automatic matching (~150 m).
+    const byHand = q.get('names');
+    const dLat = byHand ? 0.018 : 0.00135;
     const dLon = dLat / Math.cos((lat * Math.PI) / 180);
     // Ids alone are free; names (for picking by hand) are a paid call.
-    const mask = q.get('names') ? 'places.id,places.displayName,places.formattedAddress' : 'places.id';
-    const data = await google(env, '/places:searchText', mask, {
+    const area = { languageCode: 'es', locationRestriction: { rectangle: { low: { latitude: lat - dLat, longitude: lon - dLon }, high: { latitude: lat + dLat, longitude: lon + dLon } } } };
+    if (byHand) {
+      // Anything with that name, plus any church around whatever it is called. Churches first.
+      const mask = 'places.id,places.displayName,places.formattedAddress,places.types';
+      const found = await Promise.all([
+        google(env, '/places:searchText', mask, { ...area, textQuery: name }),
+        google(env, '/places:searchText', mask, { ...area, textQuery: 'iglesia', includedType: 'church' }),
+      ]);
+      const all = [...new Map(found.flatMap((r) => r.places || []).map((p) => [p.id, p])).values()];
+      const rank = (p) => (p.types?.includes('church') ? 0 : p.types?.includes('place_of_worship') ? 1 : 2);
+      return json({ places: all.sort((a, b) => rank(a) - rank(b)) });
+    }
+    const data = await google(env, '/places:searchText', 'places.id', {
       textQuery: name,
       // Not villages, streets or businesses with the same name.
       includedType: 'church',
