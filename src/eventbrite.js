@@ -20,6 +20,8 @@ const LOCK_MS = 60 * 1000;
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS eventbrite_sites (site TEXT PRIMARY KEY, organizer_id TEXT, locked_until INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0)',
   'CREATE TABLE IF NOT EXISTS eventbrite_events (eb_id TEXT PRIMARY KEY, site TEXT NOT NULL, event_id TEXT NOT NULL, start_utc TEXT NOT NULL, hash TEXT NOT NULL, ticket_id TEXT, published INTEGER NOT NULL DEFAULT 0)',
+  'CREATE TABLE IF NOT EXISTS eventbrite_images (site TEXT NOT NULL, url TEXT NOT NULL, logo_id TEXT NOT NULL, PRIMARY KEY (site, url))',
+  'CREATE TABLE IF NOT EXISTS eventbrite_content (eb_id TEXT PRIMARY KEY, hash TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS eventbrite_venues (site TEXT NOT NULL, place TEXT NOT NULL, venue_id TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (site, place))',
 ];
 
@@ -104,7 +106,11 @@ export function desiredListings(cfg, now = Date.now()) {
     const type = (cfg?.['event-types']?.list ?? []).find((t) => String(t?.id || '').toLowerCase() === String(e.type || '').toLowerCase());
     const title = String(e.title || e.summary || type?.label || '').trim();
     if (!location || !title) continue;
-    const summary = text(e.description || e.notes).slice(0, 140);
+    const description = text(e.description || e.notes);
+    const summary = description.slice(0, 140);
+    // The event's own images, or the group's (defaults first, then the group's own picture).
+    const picture = list(e.images)[0] ?? list(type?.images)[0] ?? list(type?.image)[0];
+    const image = String((typeof picture === 'object' ? picture?.src || picture?.url : picture) || '');
     for (const date of list(e.date).map(isoDate).filter(Boolean)) {
       for (const time of list(e.times)) {
         const m = String(time).match(/^\s*([01]?\d|2[0-3])[:.]([0-5]\d)/);
@@ -115,6 +121,8 @@ export function desiredListings(cfg, now = Date.now()) {
           eventId: String(e.id),
           start: utc(start),
           ...venueFor(cfg, location),
+          description,
+          image,
           event: {
             name: { html: escapeHtml(title) },
             summary,
@@ -143,11 +151,11 @@ export function matchListings(wanted, rows) {
   return { pairs, leftover: free };
 }
 
-async function call(env, path, body) {
+async function call(env, path, body, method = 'POST') {
   const res = await fetch(`${API}${path}`, {
-    method: 'POST',
+    method,
     headers: { Authorization: `Bearer ${env.EVENTBRITE_TOKEN}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body ?? {}),
+    body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
     signal: AbortSignal.timeout(10000),
   });
   const data = await res.json().catch(() => ({}));
@@ -189,6 +197,80 @@ async function venueId(env, slug, { key, venue }) {
   return id;
 }
 
+// Where a config image value lives, resolved like the website does (/media/a/b -> <base>/a-b).
+export function mediaUrl(cfg, slug, value) {
+  if (/^https?:\/\//.test(value)) return value;
+  if (!value.startsWith('/media/')) return null;
+  const base = cfg?._media?.base || `https://data.parroquia.app/${slug}`;
+  return `${base}/${value.slice('/media/'.length).replace(/\//g, '-')}`;
+}
+
+// Image bytes, from R2 when it is our own file.
+async function readImage(env, url) {
+  const own = 'https://data.parroquia.app/';
+  if (url.startsWith(own)) {
+    const obj = await env.CONTENT.get(decodeURIComponent(url.slice(own.length)));
+    if (obj) return obj.arrayBuffer();
+  }
+  const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error(`image ${url} -> ${res.status}`);
+  return res.arrayBuffer();
+}
+
+// Eventbrite takes JPEG and PNG only; the editor stores WebP.
+async function toUploadable(env, bytes) {
+  const [a, b] = new Uint8Array(bytes);
+  if (a === 0xff && b === 0xd8) return { bytes, type: 'image/jpeg', name: 'event.jpg' };
+  if (a === 0x89 && b === 0x50) return { bytes, type: 'image/png', name: 'event.png' };
+  if (!env.IMAGES) throw new Error('the IMAGES binding is needed to convert this image');
+  const out = await env.IMAGES.input(new Response(bytes).body)
+    .transform({ width: 2160, fit: 'scale-down' })
+    .output({ format: 'image/jpeg' });
+  return { bytes: await out.response().arrayBuffer(), type: 'image/jpeg', name: 'event.jpg' };
+}
+
+// Upload once per site and URL; returns Eventbrite's image id.
+async function logoId(env, slug, url) {
+  const row = await q(env, 'SELECT logo_id FROM eventbrite_images WHERE site = ? AND url = ?', slug, url).first();
+  if (row) return row.logo_id;
+  const file = await toUploadable(env, await readImage(env, url));
+  const ins = await call(env, '/media/upload/?type=image-event-logo', null, 'GET');
+  const form = new FormData();
+  for (const [k, v] of Object.entries(ins.upload_data)) form.append(k, v);
+  form.append(ins.file_parameter_name, new Blob([file.bytes], { type: file.type }), file.name); // must be last
+  const res = await fetch(ins.upload_url, { method: 'POST', body: form, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(`image upload -> ${res.status}`);
+  const id = String((await call(env, '/media/upload/', { upload_token: ins.upload_token })).id);
+  await q(env, 'INSERT OR REPLACE INTO eventbrite_images (site, url, logo_id) VALUES (?, ?, ?)', slug, url, id).run();
+  return id;
+}
+
+// The long "About this event" text is separate from the event, and versioned.
+async function setDescription(env, id, description) {
+  const hash = await hashOf(description);
+  const row = await q(env, 'SELECT hash FROM eventbrite_content WHERE eb_id = ?', id).first();
+  if (row?.hash === hash || (!row && !description)) return;
+  const current = await call(env, `/events/${id}/structured_content/?purpose=listing`, null, 'GET');
+  const version = Number(current.page_version_number || 0) + 1;
+  const html = description.split(/\n+/).map((p) => `<p>${escapeHtml(p)}</p>`).join('');
+  await call(env, `/events/${id}/structured_content/${version}/`, {
+    modules: [{ type: 'text', data: { body: { type: 'text', text: html, alignment: 'left' } } }],
+    publish: true,
+    purpose: 'listing',
+  });
+  await q(env, 'INSERT OR REPLACE INTO eventbrite_content (eb_id, hash) VALUES (?, ?)', id, hash).run();
+}
+
+// A missing picture or text must not keep the event from being listed.
+async function optional(slug, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    console.error(`eventbrite: ${slug}:`, err.message);
+    return null;
+  }
+}
+
 // Create or update one listing. The row is stored as soon as the event exists, so a failure
 // in a later step is resumed by the next save instead of creating a second event.
 async function upsert(env, slug, cfg, want, row) {
@@ -197,6 +279,9 @@ async function upsert(env, slug, cfg, want, row) {
     organizer_id: await organizerId(env, slug, cfg),
     venue_id: await venueId(env, slug, want),
   };
+  const url = want.image && mediaUrl(cfg, slug, want.image);
+  const logo = url && (await optional(slug, () => logoId(env, slug, url)));
+  if (logo) event.logo_id = logo;
   const hash = await hashOf(event);
   let { eb_id: id, ticket_id: ticket, published } = row || {};
   if (!id) {
@@ -210,6 +295,7 @@ async function upsert(env, slug, cfg, want, row) {
     ticket = String((await call(env, `/events/${id}/ticket_classes/`, { ticket_class: TICKET })).id);
     await q(env, 'UPDATE eventbrite_events SET ticket_id = ? WHERE eb_id = ?', ticket, id).run();
   }
+  await optional(slug, () => setDescription(env, id, want.description));
   if (!published) {
     await call(env, `/events/${id}/publish/`);
     await q(env, 'UPDATE eventbrite_events SET published = 1 WHERE eb_id = ?', id).run();

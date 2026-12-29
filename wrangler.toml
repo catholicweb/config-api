@@ -131,6 +131,10 @@ database_id = "b6cb7a2e-8f36-46d5-9c84-7e29dbabaf88"
 migrations_dir = "migrations-auth"
 
 
+# Images binding: converts the editor's WebP pictures to JPEG for Eventbrite (src/eventbrite.js).
+[images]
+binding = "IMAGES"
+
 [observability.logs]
 enabled = true
 invocation_logs = true
