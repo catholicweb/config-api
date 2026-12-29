@@ -1,11 +1,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { syncEventbrite, desiredListings, madridToUtc } from '../../src/eventbrite.js';
+import { syncEventbrite, desiredListings, madridToUtc, townOf } from '../../src/eventbrite.js';
 import { makeD1 } from '../helpers/d1.js';
 
 const config = () => ({
   title: 'Parroquia',
   'event-types': { list: [{ id: 'talk', defaults: { eventbrite: true, location: ['c'], times: ['19:00'] } }] },
-  info: { places: [{ id: 'c', name: 'Iglesia', geo: '42.1, -1.6' }] },
+  info: { places: [{ id: 'c', name: 'Iglesia', geo: '42.1, -1.6', address: 'C. Mayor, 1, 31500 Tudela, Navarra, España' }] },
   calendar: { events: { list: [{ id: 'a', type: 'talk', title: 'Charla', date: ['2099-07-01'], location: [] }] } },
 });
 
@@ -15,6 +15,12 @@ describe('eventbrite', () => {
   it('converts Spanish time, summer and winter', () => {
     expect(new Date(madridToUtc('2027-07-01', 19, 0)).toISOString()).toBe('2027-07-01T17:00:00.000Z');
     expect(new Date(madridToUtc('2027-01-01', 19, 0)).toISOString()).toBe('2027-01-01T18:00:00.000Z');
+  });
+
+  it('reads the town from an address', () => {
+    expect(townOf('C. Mayor, 1, 31500 Tudela, Navarra, España')).toEqual({ city: 'Tudela', postal_code: '31500' });
+    expect(townOf('Plaza Vieja, 2, Lesaka')).toEqual({ city: 'Lesaka' });
+    expect(townOf('Calle Mayor')).toBeNull();
   });
 
   it('reads type defaults and applies the skip rules', () => {

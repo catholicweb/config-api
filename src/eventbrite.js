@@ -53,12 +53,27 @@ function isoDate(v) {
   return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : null;
 }
 
+// Eventbrite requires a town. Read it from "Street 1, 31500 Tudela, Navarra, España".
+export function townOf(address) {
+  const parts = String(address ?? '').split(',').map((p) => p.trim()).filter((p) => p && !/^(españa|spain|francia|france)$/i.test(p));
+  for (const [i, part] of parts.entries()) {
+    const m = part.match(/\b(\d{5})\b\s*(.*)$/);
+    const city = m && (m[2] || parts[i + 1]);
+    if (city) return { city, postal_code: m[1] };
+  }
+  // No postcode: the last part after the street that is not a number.
+  const city = parts.slice(1).reverse().find((p) => !/\d/.test(p));
+  return city ? { city } : null;
+}
+
 // Location value (place id, place name or free text) -> the venue to create.
 function venueFor(cfg, value) {
   const norm = (s) => String(s ?? '').trim().toLowerCase();
   const places = cfg?.info?.places ?? [];
   const place = places.find((p) => p && norm(p.id) === norm(value)) || places.find((p) => p && norm(p.name) === norm(value));
   const name = String(place?.name || value).trim();
+  // A place without a usable address borrows the town of another place of the site.
+  const town = townOf(place?.address) ?? places.map((p) => townOf(p?.address)?.city).filter(Boolean).map((city) => ({ city }))[0];
   const [lat, lng] = String(place?.geo ?? '').split(',').map((n) => parseFloat(n));
   return {
     key: String(place?.id || name),
@@ -66,7 +81,8 @@ function venueFor(cfg, value) {
       name,
       address: {
         address_1: String(place?.address || name).trim(),
-        country: 'ES',
+        ...town,
+        country: /(francia|france)\s*$/i.test(String(place?.address ?? '').trim()) ? 'FR' : 'ES',
         ...(Number.isFinite(lat) && Number.isFinite(lng) ? { latitude: String(lat), longitude: String(lng) } : {}),
       },
     },
@@ -165,6 +181,7 @@ async function venueId(env, slug, { key, venue }) {
   const hash = await hashOf(venue);
   const row = await q(env, 'SELECT venue_id, hash FROM eventbrite_venues WHERE site = ? AND place = ?', slug, key).first();
   if (row?.hash === hash) return row.venue_id;
+  if (!venue.address.city) throw new Error(`place "${venue.name}" needs an address with its town`);
   const path = row ? `/venues/${row.venue_id}/` : `/organizations/${env.EVENTBRITE_ORG_ID}/venues/`;
   const saved = await call(env, path, { venue });
   const id = String(row?.venue_id || saved.id);
