@@ -1,38 +1,32 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { handleGoogle } from '../../src/google-places.js';
 
-const church = (id, name, types = ['church', 'place_of_worship']) => ({ id, displayName: { text: name }, types });
-
-// `answers` maps each textQuery to the places Google would return.
-async function find(name, answers) {
-  const asked = [];
-  vi.stubGlobal('fetch', async (_url, init) => {
-    const { textQuery, includedType } = JSON.parse(init.body);
-    asked.push(includedType ? `${textQuery}:${includedType}` : textQuery);
-    return Response.json({ places: answers[textQuery] });
+async function find(extra, places = []) {
+  const calls = [];
+  vi.stubGlobal('fetch', async (url, init) => {
+    calls.push({ url: String(url), mask: init.headers['X-Goog-FieldMask'], body: JSON.parse(init.body) });
+    return Response.json({ places });
   });
-  const url = new URL(`https://api.test/sites/x/google/find?lat=42.7&lon=-1.6&name=${encodeURIComponent(name)}`);
-  const body = await (await handleGoogle({ GOOGLE_MAPS_API_KEY: 'k' }, url)).json();
-  return { ids: body.places.map((p) => p.id), asked };
+  const url = new URL(`https://api.test/sites/x/google/find?lat=42.7&lon=-1.6&name=Galar${extra}`);
+  return { body: await (await handleGoogle({ GOOGLE_MAPS_API_KEY: 'k' }, url)).json(), calls };
 }
 
 afterEach(() => vi.unstubAllGlobals());
 
-describe('automatic matching', () => {
-  it('takes the only temple, whatever its name and even if not classed as church', async () => {
-    const r = await find('Galar', { iglesia: [church('a', 'San Pedro', ['place_of_worship'])] });
-    expect(r).toEqual({ ids: ['a'], asked: ['iglesia'] });
+describe('google find', () => {
+  it('matches automatically with one free, ids-only search for parishes within 300 m', async () => {
+    const { body, calls } = await find('', [{ id: 'a' }]);
+    expect(body.places).toEqual([{ id: 'a' }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].mask).toBe('places.id');
+    expect(calls[0].body.textQuery).toBe('parroquia');
+    const { low, high } = calls[0].body.locationRestriction.rectangle;
+    expect((high.latitude - low.latitude) * 111_000 / 2).toBeCloseTo(300, -1);
   });
-  it('ignores what is not a temple and tries the other words', async () => {
-    const r = await find('Galar', { iglesia: [church('v', 'Galar', ['locality'])], parroquia: [], ermita: [church('e', 'Ermita')] });
-    expect(r).toEqual({ ids: ['e'], asked: ['iglesia', 'parroquia', 'ermita'] });
-  });
-  it('tells several apart by a distinctive word, or leaves the choice', async () => {
-    const two = { iglesia: [church('a', 'Iglesia de San Pedro'), church('b', 'Ermita de San Blas')] };
-    expect((await find('San Blas', two)).ids).toEqual(['b']);
-    expect((await find('Galar', two)).ids).toEqual(['a', 'b']);
-  });
-  it('gives nothing when there is no temple', async () => {
-    expect((await find('Galar', { iglesia: [], parroquia: [], ermita: [] })).ids).toEqual([]);
+  it('by hand also lists anything within 50 m, each place once', async () => {
+    const { body, calls } = await find('&names=1', [{ id: 'a', types: ['church'] }]);
+    const near = calls.find((c) => c.url.endsWith('/places:searchNearby'));
+    expect(near.body.locationRestriction.circle.radius).toBe(50);
+    expect(body.places).toHaveLength(1);
   });
 });
