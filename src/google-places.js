@@ -4,6 +4,8 @@
  * Needs the secret GOOGLE_MAPS_API_KEY.
  *
  *   GET /sites/:slug/google/find?name=&lat=&lon=            ids of the parishes within ~300 m
+ *   GET /sites/:slug/google/find?lat=&lon=&nearby=1         what is within 500 m, closest first: churches, or else
+ *                                                           places of any type ({ places, fallback }; no `name`)
  *   GET /sites/:slug/google/find?...&names=1                search for `name` near there, closest first
  *   GET /sites/:slug/google/place?id=                       contact details of one place
  *   GET /sites/:slug/google/resolve?url=                    full URL behind a Maps share link
@@ -11,7 +13,16 @@
 const API = 'https://places.googleapis.com/v1';
 const DETAILS = 'id,displayName,formattedAddress,location,nationalPhoneNumber,websiteUri,googleMapsUri';
 
+const NEARBY_RADIUS = 500; // metres: a hard limit, not a preference
+const LISTED = 'places.id,places.displayName,places.formattedAddress,places.location';
+
 const json = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+
+const byDistance = (lat, lon) => {
+  const east = Math.cos((lat * Math.PI) / 180);
+  const far = (p) => (p.location ? Math.hypot(p.location.latitude - lat, (p.location.longitude - lon) * east) : Infinity);
+  return (a, b) => far(a) - far(b);
+};
 
 async function google(env, path, mask, body) {
   const res = await fetch(`${API}${path}`, {
@@ -22,6 +33,18 @@ async function google(env, path, mask, body) {
   });
   if (!res.ok) throw new Error(`google ${res.status}`);
   return res.json();
+}
+
+/** Everything within NEARBY_RADIUS of the point, restricted to `types` when given. */
+async function nearby(env, lat, lon, types) {
+  const data = await google(env, '/places:searchNearby', LISTED, {
+    languageCode: 'es',
+    maxResultCount: 20,
+    rankPreference: 'DISTANCE',
+    ...(types && { includedTypes: types }),
+    locationRestriction: { circle: { center: { latitude: lat, longitude: lon }, radius: NEARBY_RADIUS } },
+  });
+  return data.places || [];
 }
 
 const SHORT = new Set(['maps.app.goo.gl', 'goo.gl']);
@@ -61,15 +84,21 @@ export async function handleGoogle(env, url) {
     const name = (q.get('name') || '').trim().slice(0, 200);
     const lat = Number(q.get('lat') || NaN);
     const lon = Number(q.get('lon') || NaN);
-    if (!name || !(Math.abs(lat) < 89 && Math.abs(lon) <= 180)) return json({ error: 'bad request' }, 400);
-    // By hand, `name` is what was typed. The area is only preferred, so nothing is cut off.
+    if (!(Math.abs(lat) < 89 && Math.abs(lon) <= 180)) return json({ error: 'bad request' }, 400);
+    // Picking by hand: churches within 500 m; only when there are none, anything within 500 m.
+    if (q.get('nearby')) {
+      let places = await nearby(env, lat, lon, ['church']);
+      const fallback = !places.length;
+      if (fallback) places = await nearby(env, lat, lon);
+      return json({ places: places.sort(byDistance(lat, lon)), fallback });
+    }
+    if (!name) return json({ error: 'bad request' }, 400);
+    // A pasted link: `name` is what it says. The area is only preferred, so nothing is cut off.
     if (q.get('names')) {
-      const data = await google(env, '/places:searchText', 'places.id,places.displayName,places.formattedAddress,places.location', {
-        languageCode: 'es', textQuery: name, locationBias: { circle: { center: { latitude: lat, longitude: lon }, radius: 500 } },
+      const data = await google(env, '/places:searchText', LISTED, {
+        languageCode: 'es', textQuery: name, locationBias: { circle: { center: { latitude: lat, longitude: lon }, radius: NEARBY_RADIUS } },
       });
-      const east = Math.cos((lat * Math.PI) / 180);
-      const far = (p) => (p.location ? Math.hypot(p.location.latitude - lat, (p.location.longitude - lon) * east) : Infinity);
-      return json({ places: (data.places || []).sort((a, b) => far(a) - far(b)) });
+      return json({ places: (data.places || []).sort(byDistance(lat, lon)) });
     }
     // Automatic matching: a box of ~300 m, and only ids are asked for, which is free.
     const dLat = 0.0027;
