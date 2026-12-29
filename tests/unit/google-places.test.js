@@ -23,10 +23,13 @@ describe('google find', () => {
     const { low, high } = calls[0].body.locationRestriction.rectangle;
     expect((high.latitude - low.latitude) * 111_000 / 2).toBeCloseTo(300, -1);
   });
-  it('by hand also lists anything within 50 m, each place once', async () => {
-    const { body, calls } = await find('&names=1', [{ id: 'a', types: ['church'] }]);
-    const near = calls.find((c) => c.url.endsWith('/places:searchNearby'));
-    expect(near.body.locationRestriction.circle.radius).toBe(50);
-    expect(body.places).toHaveLength(1);
+  it('by hand searches what was typed, favouring 500 m, closest first', async () => {
+    const at = (id, latitude) => ({ id, location: { latitude, longitude: -1.6 } });
+    const { body, calls } = await find('&names=1', [at('far', 42.71), at('near', 42.7001)]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.textQuery).toBe('Galar');
+    expect(calls[0].body.locationBias.circle.radius).toBe(500);
+    expect(calls[0].body.locationRestriction).toBeUndefined();
+    expect(body.places.map((p) => p.id)).toEqual(['near', 'far']);
   });
 });
