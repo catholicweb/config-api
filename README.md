@@ -526,7 +526,10 @@ on (their own, or their event type's default) are published under one Eventbrite
 with one organizer profile per site (`src/eventbrite.js`). Later changes update the listing;
 switching it off or deleting the event unpublishes it.
 
-- One listing per date and time, lasting 1 hour, with a free ticket (100 places).
+- The organizer profile is named after the site's `info.title` (the slug stays the key) and uses
+  the site icon (`theme.icon` / `icon`) as its logo; a changed title or icon is sent on the next save.
+- One listing per date and time, lasting 1 hour, with a free ticket (100 places). The venue's
+  street line (`address_1`) holds only the street: town and postcode are sent as their own fields.
 - Skipped: repeating events, sign-up forms with `registrationMax`, and events without a future
   date, a time, a location or a title.
 - Eventbrite refuses to unpublish an event that has orders: cancel it by hand there.

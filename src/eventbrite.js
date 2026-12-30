@@ -23,12 +23,18 @@ const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS eventbrite_images (site TEXT NOT NULL, url TEXT NOT NULL, logo_id TEXT NOT NULL, PRIMARY KEY (site, url))',
   'CREATE TABLE IF NOT EXISTS eventbrite_content (eb_id TEXT PRIMARY KEY, hash TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS eventbrite_venues (site TEXT NOT NULL, place TEXT NOT NULL, venue_id TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (site, place))',
+  'CREATE TABLE IF NOT EXISTS eventbrite_organizers (site TEXT PRIMARY KEY, hash TEXT NOT NULL)',
 ];
 
 export const eventbriteEnabled = (env) => !!(env.EVENTBRITE_TOKEN && env.EVENTBRITE_ORG_ID && env.REGDB);
 
 const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).filter((x) => x !== '' && x != null);
 const text = (v) => String(list(v)[0] ?? '').trim();
+// A config image: a string, or a list / { src | url } object of them.
+const pickImage = (v) => {
+  const p = list(v)[0];
+  return String((p && typeof p === 'object' ? p.src || p.url : p) || '').trim();
+};
 const escapeHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 // Eventbrite wants UTC without milliseconds.
 const utc = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -55,17 +61,20 @@ function isoDate(v) {
   return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : null;
 }
 
-// Eventbrite requires a town. Read it from "Street 1, 31500 Tudela, Navarra, España".
+// Eventbrite requires a town. Read it from "Street 1, 31500 Tudela, Navarra, España" and split the
+// address in street / postcode / town, so the street line does not repeat the town.
 export function townOf(address) {
   const parts = String(address ?? '').split(',').map((p) => p.trim()).filter((p) => p && !/^(españa|spain|francia|france)$/i.test(p));
   for (const [i, part] of parts.entries()) {
-    const m = part.match(/\b(\d{5})\b\s*(.*)$/);
-    const city = m && (m[2] || parts[i + 1]);
-    if (city) return { city, postal_code: m[1] };
+    const m = part.match(/^(.*?)\s*\b(\d{5})\b\s*(.*)$/); // "31500 Tudela", "Tudela 31500" or just "31500"
+    if (!m) continue;
+    const [, pre, code, post] = m;
+    const city = post || pre || parts[i + 1];
+    if (city) return { city, postal_code: code, street: [...parts.slice(0, i), post ? pre : ''].filter(Boolean).join(', ') };
   }
-  // No postcode: the last part after the street that is not a number.
-  const city = parts.slice(1).reverse().find((p) => !/\d/.test(p));
-  return city ? { city } : null;
+  // No postcode: "Street, Town[, Province]" -> the first part after the street that is not a number.
+  const i = parts.findIndex((p, n) => n > 0 && !/\d/.test(p));
+  return i === -1 ? null : { city: parts[i], street: parts.slice(0, i).join(', ') };
 }
 
 // Location value (place id, place name or free text) -> the venue to create.
@@ -74,15 +83,17 @@ function venueFor(cfg, value) {
   const places = cfg?.info?.places ?? [];
   const place = places.find((p) => p && norm(p.id) === norm(value)) || places.find((p) => p && norm(p.name) === norm(value));
   const name = String(place?.name || value).trim();
+  const parsed = townOf(place?.address);
+  const { street, ...own } = parsed ?? {};
   // A place without a usable address borrows the town of another place of the site.
-  const town = townOf(place?.address) ?? places.map((p) => townOf(p?.address)?.city).filter(Boolean).map((city) => ({ city }))[0];
+  const town = parsed ? own : places.map((p) => townOf(p?.address)?.city).filter(Boolean).map((city) => ({ city }))[0];
   const [lat, lng] = String(place?.geo ?? '').split(',').map((n) => parseFloat(n));
   return {
     key: String(place?.id || name),
     venue: {
       name,
       address: {
-        address_1: String(place?.address || name).trim(),
+        address_1: parsed ? street || name : String(place?.address || name).trim(),
         ...town,
         country: /(francia|france)\s*$/i.test(String(place?.address ?? '').trim()) ? 'FR' : 'ES',
         ...(Number.isFinite(lat) && Number.isFinite(lng) ? { latitude: String(lat), longitude: String(lng) } : {}),
@@ -94,6 +105,7 @@ function venueFor(cfg, value) {
 // The listings the config asks for: one per flagged event, future date and time.
 export function desiredListings(cfg, now = Date.now()) {
   const out = [];
+  const seen = new Set(); // the same date or time written twice is one listing
   for (const raw of cfg?.calendar?.events?.list ?? []) {
     if (!raw?.id) continue;
     // A null switch means "unset": it inherits the type's default, like a missing key.
@@ -110,13 +122,14 @@ export function desiredListings(cfg, now = Date.now()) {
     const summary = description.slice(0, 140);
     // The event's own images, or the group's (defaults first, then the group's own picture).
     const picture = list(e.images)[0] ?? list(type?.images)[0] ?? list(type?.image)[0];
-    const image = String((typeof picture === 'object' ? picture?.src || picture?.url : picture) || '');
+    const image = pickImage(picture);
     for (const date of list(e.date).map(isoDate).filter(Boolean)) {
       for (const time of list(e.times)) {
         const m = String(time).match(/^\s*([01]?\d|2[0-3])[:.]([0-5]\d)/);
         if (!m) continue;
         const start = madridToUtc(date, Number(m[1]), Number(m[2]));
-        if (!(start > now)) continue;
+        if (!(start > now) || seen.has(`${e.id}|${start}`)) continue;
+        seen.add(`${e.id}|${start}`);
         out.push({
           eventId: String(e.id),
           start: utc(start),
@@ -154,7 +167,9 @@ export function matchListings(wanted, rows) {
 async function call(env, path, body, method = 'POST') {
   const res = await fetch(`${API}${path}`, {
     method,
-    headers: { Authorization: `Bearer ${env.EVENTBRITE_TOKEN}`, 'Content-Type': 'application/json' },
+    // With a JSON content type Eventbrite looks for the arguments in the (empty) body and ignores the
+    // query string ("type - This field is required"), so a GET carries no content type.
+    headers: { Authorization: `Bearer ${env.EVENTBRITE_TOKEN}`, ...(method === 'GET' ? {} : { 'Content-Type': 'application/json' }) },
     body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
     signal: AbortSignal.timeout(10000),
   });
@@ -174,15 +189,31 @@ async function hashOf(value) {
 
 const q = (env, sql, ...args) => env.REGDB.prepare(sql).bind(...args);
 
+// The organizer profile wears the site's own name (info.title) and icon; the slug is only the key.
 async function organizerId(env, slug, cfg) {
   const row = await q(env, 'SELECT organizer_id FROM eventbrite_sites WHERE site = ?', slug).first();
-  if (row?.organizer_id) return row.organizer_id;
-  const name = String(cfg?.title || slug).trim();
-  const created = await call(env, `/organizations/${env.EVENTBRITE_ORG_ID}/organizers/`, {
-    organizer: { name, website: `https://${slug.toLowerCase()}.parroquia.app` },
-  });
-  await q(env, 'UPDATE eventbrite_sites SET organizer_id = ? WHERE site = ?', String(created.id), slug).run();
-  return String(created.id);
+  const name = String(cfg?.info?.title || cfg?.title || slug).trim();
+  const icon = pickImage(cfg?.theme?.icon) || pickImage(cfg?.icon);
+  const url = icon && mediaUrl(cfg, slug, icon);
+  const hash = await hashOf({ name, logo: url || '' });
+  const saved = await q(env, 'SELECT hash FROM eventbrite_organizers WHERE site = ?', slug).first();
+  if (row?.organizer_id && saved?.hash === hash) return row.organizer_id;
+  const logo = url && (await optional(slug, () => logoId(env, slug, url, 'image-organizer-logo')));
+  const organizer = { name, ...(logo ? { logo_id: logo } : {}) };
+  let id = row?.organizer_id;
+  if (id) {
+    // Renaming or a new logo must not keep the events from being listed.
+    if (!(await optional(slug, () => call(env, `/organizers/${id}/`, { organizer })))) return id;
+  } else {
+    const created = await call(env, `/organizations/${env.EVENTBRITE_ORG_ID}/organizers/`, {
+      organizer: { ...organizer, website: `https://${slug.toLowerCase()}.parroquia.app` },
+    });
+    id = String(created.id);
+    await q(env, 'UPDATE eventbrite_sites SET organizer_id = ? WHERE site = ?', id, slug).run();
+  }
+  // A logo that failed to upload is tried again on the next save.
+  if (!url || logo) await q(env, 'INSERT OR REPLACE INTO eventbrite_organizers (site, hash) VALUES (?, ?)', slug, hash).run();
+  return id;
 }
 
 async function venueId(env, slug, { key, venue }) {
@@ -229,19 +260,20 @@ async function toUploadable(env, bytes) {
   return { bytes: await out.response().arrayBuffer(), type: 'image/jpeg', name: 'event.jpg' };
 }
 
-// Upload once per site and URL; returns Eventbrite's image id.
-async function logoId(env, slug, url) {
-  const row = await q(env, 'SELECT logo_id FROM eventbrite_images WHERE site = ? AND url = ?', slug, url).first();
+// Upload once per site, URL and kind of image; returns Eventbrite's image id.
+async function logoId(env, slug, url, type = 'image-event-logo') {
+  const key = type === 'image-event-logo' ? url : `${type}|${url}`; // event keys stay as they were
+  const row = await q(env, 'SELECT logo_id FROM eventbrite_images WHERE site = ? AND url = ?', slug, key).first();
   if (row) return row.logo_id;
   const file = await toUploadable(env, await readImage(env, url));
-  const ins = await call(env, '/media/upload/?type=image-event-logo', null, 'GET');
+  const ins = await call(env, `/media/upload/?type=${type}`, null, 'GET');
   const form = new FormData();
   for (const [k, v] of Object.entries(ins.upload_data)) form.append(k, v);
   form.append(ins.file_parameter_name, new Blob([file.bytes], { type: file.type }), file.name); // must be last
   const res = await fetch(ins.upload_url, { method: 'POST', body: form, signal: AbortSignal.timeout(15000) });
   if (!res.ok) throw new Error(`image upload -> ${res.status}`);
   const id = String((await call(env, '/media/upload/', { upload_token: ins.upload_token })).id);
-  await q(env, 'INSERT OR REPLACE INTO eventbrite_images (site, url, logo_id) VALUES (?, ?, ?)', slug, url, id).run();
+  await q(env, 'INSERT OR REPLACE INTO eventbrite_images (site, url, logo_id) VALUES (?, ?, ?)', slug, key, id).run();
   return id;
 }
 
