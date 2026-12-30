@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { syncEventbrite, desiredListings, madridToUtc, townOf } from '../../src/eventbrite.js';
+import { syncEventbrite, desiredListings, madridToUtc, townOf, mdToHtml } from '../../src/eventbrite.js';
 import { makeD1 } from '../helpers/d1.js';
 
 const config = () => ({
@@ -33,6 +33,64 @@ describe('eventbrite', () => {
     const [one, ...rest] = desiredListings(cfg);
     expect(rest).toEqual([]);
     expect(one.venue.address).toMatchObject({ address_1: 'C. Mayor, 1', city: 'Tudela', postal_code: '31500', country: 'ES' });
+  });
+
+  it('turns the editor markdown into the tags Eventbrite keeps', () => {
+    expect(mdToHtml('Hola **mundo** y *tú*\nsegunda línea\n\n- uno\n- dos\n\n## Título\n[web](https://a.b/x_y_z?q=1&r=2) <script>')).toBe(
+      '<p>Hola <strong>mundo</strong> y <em>tú</em><br>segunda línea</p><ul><li>uno</li><li>dos</li></ul><h2>Título</h2>' +
+        '<p><a href="https://a.b/x_y_z?q=1&amp;r=2">web</a> &lt;script&gt;</p>',
+    );
+    expect(mdToHtml('[mi página](/misa/)', 'https://s.parroquia.app')).toContain('href="https://s.parroquia.app/misa/"');
+    expect(mdToHtml('[mal](javascript:void)')).toBe('<p>mal</p>');
+  });
+
+  describe('description', () => {
+    const withEvent = (extra = {}, type = {}) => {
+      const cfg = config();
+      Object.assign(cfg['event-types'].list[0], type);
+      Object.assign(cfg.calendar.events.list[0], extra);
+      return desiredListings(cfg, Date.now(), 's')[0];
+    };
+    const link = (w) => w.blocks.at(-1).html;
+
+    it('uses the text, pictures and text/gallery sections of the event page, and links to the home', () => {
+      const w = withEvent({
+        notes: ['Una **charla**'],
+        images: ['/media/a/logo.png', '/media/a/dos.png'],
+        sections: [
+          { type: 'text', title: 'Dónde', html: 'En la iglesia' },
+          { type: 'gallery', images: ['/media/a/dos.png', '/media/a/tres.png'] },
+          { type: 'text', html: 'oculto', tags: ['hidden'] },
+          { type: 'accordion', elements: [{ title: 'q', html: 'a' }] },
+        ],
+      }, { defaults: { eventbrite: true, location: ['c'], times: ['19:00'], sections: [{ type: 'text', html: 'Del grupo' }] } });
+      expect(w.blocks.map((b) => b.kind)).toEqual(['text', 'image', 'text', 'text', 'image', 'text']);
+      expect(w.blocks[0].html).toBe('<p>Una <strong>charla</strong></p>');
+      expect(w.blocks[1].url).toBe('https://data.parroquia.app/s/a-dos.png'); // the first picture is the listing's own
+      expect(w.blocks[2].html).toBe('<p>Del grupo</p>'); // the group's default sections come first
+      expect(w.blocks[3].html).toBe('<h2>Dónde</h2><p>En la iglesia</p>');
+      expect(w.blocks[4].url).toBe('https://data.parroquia.app/s/a-tres.png'); // not repeated
+      expect(link(w)).toContain('href="https://s.parroquia.app/"');
+      expect(w.event.summary).toBe('Una charla');
+    });
+
+    it('falls back to the group page content when the event has none', () => {
+      const w = withEvent({}, { sections: [{ type: 'text', html: 'Sobre el grupo' }] });
+      expect(w.blocks.map((b) => b.html).slice(0, 1)).toEqual(['<p>Sobre el grupo</p>']);
+      expect(w.event.summary).toBe('Sobre el grupo');
+    });
+
+    it('links to the event page when it has one, unless the slug is taken', () => {
+      expect(link(withEvent({ createPage: true }))).toContain('href="https://s.parroquia.app/charla/"');
+      expect(link(withEvent({ createPage: false }, { createPage: true }))).toContain('href="https://s.parroquia.app/"');
+      expect(link(withEvent({}, { defaults: { createPage: true, eventbrite: true, location: ['c'], times: ['19:00'] } }))).toContain('/charla/');
+      const cfg = config();
+      cfg.calendar.events.list[0].createPage = true;
+      cfg.pages = { list: [{ title: 'Charla' }] };
+      expect(desiredListings(cfg, Date.now(), 's')[0].blocks.at(-1).html).toContain('href="https://s.parroquia.app/"');
+      cfg.dev = { siteurl: 'parroquia.example/' };
+      expect(desiredListings(cfg, Date.now(), 's')[0].blocks.at(-1).html).toContain('href="https://parroquia.example/"');
+    });
   });
 
   it('reads type defaults and applies the skip rules', () => {
@@ -75,7 +133,7 @@ describe('eventbrite', () => {
       return calls;
     };
 
-    expect(await run()).toHaveLength(5); // organizer, venue, event, ticket, publish
+    expect(await run()).toHaveLength(7); // organizer, venue, event, ticket, description (read + write), publish
     failPublish = false;
     expect(await run()).toEqual(['/events/N/publish/']);
     expect(await run()).toEqual([]);

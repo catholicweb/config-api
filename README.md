@@ -526,6 +526,10 @@ on (their own, or their event type's default) are published under one Eventbrite
 with one organizer profile per site (`src/eventbrite.js`). Later changes update the listing;
 switching it off or deleting the event unpublishes it.
 
+- The long description is built from the event's page: its text, pictures and the `text` and
+  `gallery` sections (the group's default sections first, hidden ones skipped; other blocks are
+  left out). With none of that, the group's own page content is used. It ends with a link to the
+  event's own page (when it has one) or to the site's home.
 - The organizer profile is named after the site's `info.title` (the slug stays the key) and uses
   the site icon (`theme.icon` / `icon`) as its logo; a changed title or icon is sent on the next save.
 - One listing per date and time, lasting 1 hour, with a free ticket (100 places). The venue's
