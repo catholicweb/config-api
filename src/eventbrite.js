@@ -10,12 +10,14 @@
  * sign-up forms with a maximum of people, events without a future date, time or location.
  */
 import { findEvent } from './registration-limits.js';
+import { slugify } from './utils.js';
 
 const API = 'https://www.eventbriteapi.com/v3';
 const TIMEZONE = 'Europe/Madrid';
 const DURATION_MS = 60 * 60 * 1000; // events only have a start time
 const TICKET = { name: 'Entrada gratuita', free: true, quantity_total: 100 };
 const LOCK_MS = 60 * 1000;
+const MAX_IMAGES = 8; // pictures in the description (each one is an upload)
 
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS eventbrite_sites (site TEXT PRIMARY KEY, organizer_id TEXT, locked_until INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0)',
@@ -77,6 +79,150 @@ export function townOf(address) {
   return i === -1 ? null : { city: parts[i], street: parts.slice(0, i).join(', ') };
 }
 
+// ---- Description: the text and image blocks of the event's page, then a link to the site ----
+
+// Markdown (what the editor stores in text blocks) -> the few tags Eventbrite's text module keeps.
+const safeHref = (url, base) => {
+  const v = String(url).trim();
+  if (/^(https?:|mailto:|tel:)/i.test(v)) return v;
+  return v.startsWith('/') && base ? base + v : null;
+};
+
+function inline(src, base) {
+  const links = [];
+  let out = escapeHtml(src).replace(/!\[[^\]]*\]\([^)]*\)/g, ''); // pictures are separate blocks
+  // Links first and out of the way, so an underscore in a URL is not read as emphasis.
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^)]*&quot;|\s+"[^"]*")?\)/g, (m, label, url) => {
+    const href = safeHref(url.replace(/&amp;/g, '&'), base);
+    if (!href) return label;
+    links.push(`<a href="${href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">${label}</a>`);
+    return `\u0000${links.length - 1}\u0000`;
+  });
+  out = out
+    .replace(/\*\*([^*\n]+)\*\*|__([^_\n]+)__/g, (m, a, b) => `<strong>${a ?? b}</strong>`)
+    .replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
+    .replace(/(^|\W)_([^_\n]+)_(?=\W|$)/g, '$1<em>$2</em>');
+  return out.replace(/\u0000(\d+)\u0000/g, (m, i) => links[Number(i)]);
+}
+
+export function mdToHtml(md, base = '') {
+  const out = [];
+  let para = [];
+  let kind = null;
+  let items = [];
+  const flushPara = () => {
+    if (para.length) out.push(`<p>${para.map((l) => inline(l, base)).join('<br>')}</p>`);
+    para = [];
+  };
+  const flushList = () => {
+    if (items.length) out.push(`<${kind}>${items.map((i) => `<li>${inline(i, base)}</li>`).join('')}</${kind}>`);
+    items = [];
+    kind = null;
+  };
+  for (const line of String(md ?? '').replace(/\r\n?/g, '\n').split('\n')) {
+    const t = line.trim();
+    let m;
+    if (!t || /^([-*_])\1{2,}$/.test(t)) {
+      flushPara();
+      flushList();
+    } else if ((m = t.match(/^(#{1,6})\s+(.*)$/))) {
+      flushPara();
+      flushList();
+      const h = m[1].length > 2 ? 3 : 2;
+      out.push(`<h${h}>${inline(m[2], base)}</h${h}>`);
+    } else if ((m = t.match(/^(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
+      flushPara();
+      const next = m[1] ? 'ol' : 'ul';
+      if (kind && kind !== next) flushList();
+      kind = next;
+      items.push(m[2]);
+    } else {
+      flushList();
+      para.push(t);
+    }
+  }
+  flushPara();
+  flushList();
+  return out.join('');
+}
+
+// The text as plain words, for the listing's one-line summary.
+const plainText = (md) =>
+  mdToHtml(md)
+    .replace(/<\/(p|li|h[23])>|<br>/g, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+// The site's own address: its custom domain, else <slug>.parroquia.app.
+export function siteUrl(cfg, slug) {
+  const raw = String(cfg?.dev?.siteurl || '').trim().replace(/\/+$/, '');
+  if (raw) return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  return slug ? `https://${String(slug).toLowerCase()}.parroquia.app` : '';
+}
+
+const sectionsOf = (v) => (Array.isArray(v) ? v : v ? [v] : []).filter((s) => s && typeof s === 'object');
+
+// Mirrors web-template eventPages.js: does this event get its own page, and which slugs are taken.
+function typeMode(type, legacy) {
+  if (['none', 'type', 'event'].includes(type?.pageMode)) return type.pageMode;
+  if (type?.createPage === true) return 'type';
+  return legacy.includes(String(type?.id || '').toLowerCase().trim()) ? 'event' : 'none';
+}
+
+function takenSlugs(cfg, legacy) {
+  const taken = new Set(['index', '404']);
+  for (const p of cfg?.pages?.list ?? []) if (p) taken.add(p.slug || slugify(p.title || ''));
+  for (const p of cfg?.info?.places ?? []) if (p?.name && p.createPage !== false) taken.add(slugify(p.name));
+  for (const t of cfg?.['event-types']?.list ?? []) {
+    if (typeMode(t, legacy) === 'type') taken.add(slugify(t.label || t.defaults?.title || t.defaults?.name || t.id || ''));
+  }
+  return taken;
+}
+
+// The event's own page on the site (the build names it after the title), or the home page.
+function linkFor(cfg, slug, e, type) {
+  const base = siteUrl(cfg, slug);
+  if (!base) return '';
+  const legacy = list(cfg?.pages?.pageperevent).map((x) => String(x).toLowerCase().trim());
+  const wanted = typeof e.createPage === 'boolean' ? e.createPage : typeMode(type, legacy) === 'event';
+  const pageSlug = slugify(String(e.title || e.summary || '').trim());
+  return wanted && pageSlug && !takenSlugs(cfg, legacy).has(pageSlug) ? `${base}/${pageSlug}/` : `${base}/`;
+}
+
+// What an event page shows of the text and image blocks, in the page's order: intro text, its
+// pictures, then the authored sections (text and gallery; the rest cannot be told on Eventbrite).
+// `skip` is the listing's own picture, which is not repeated.
+function pageBlocks(cfg, slug, { intro, images, sections }, skip) {
+  const base = siteUrl(cfg, slug);
+  const blocks = [];
+  const seen = new Set(skip ? [skip] : []);
+  let firstText = '';
+  const addText = (md, title) => {
+    if (!String(md ?? '').trim()) return;
+    firstText ||= String(md);
+    blocks.push({ kind: 'text', html: (title ? `<h2>${escapeHtml(String(title).trim())}</h2>` : '') + mdToHtml(md, base) });
+  };
+  const addImages = (values) => {
+    for (const v of list(values)) {
+      const url = mediaUrl(cfg, slug, pickImage(v));
+      if (!url || seen.has(url) || blocks.filter((b) => b.kind === 'image').length >= MAX_IMAGES) continue;
+      seen.add(url);
+      blocks.push({ kind: 'image', url });
+    }
+  };
+  addText(intro);
+  addImages(images);
+  for (const s of sections) {
+    if (list(s.tags).includes('hidden')) continue;
+    const block = s._block || s.type;
+    if (block === 'text') addText(s.html, s.title);
+    else if (block === 'gallery') addImages(s.images);
+  }
+  return { blocks, firstText };
+}
+
 // Location value (place id, place name or free text) -> the venue to create.
 function venueFor(cfg, value) {
   const norm = (s) => String(s ?? '').trim().toLowerCase();
@@ -103,7 +249,7 @@ function venueFor(cfg, value) {
 }
 
 // The listings the config asks for: one per flagged event, future date and time.
-export function desiredListings(cfg, now = Date.now()) {
+export function desiredListings(cfg, now = Date.now(), slug = '') {
   const out = [];
   const seen = new Set(); // the same date or time written twice is one listing
   for (const raw of cfg?.calendar?.events?.list ?? []) {
@@ -118,11 +264,20 @@ export function desiredListings(cfg, now = Date.now()) {
     const type = (cfg?.['event-types']?.list ?? []).find((t) => String(t?.id || '').toLowerCase() === String(e.type || '').toLowerCase());
     const title = String(e.title || e.summary || type?.label || '').trim();
     if (!location || !title) continue;
-    const description = text(e.description || e.notes);
-    const summary = description.slice(0, 140);
     // The event's own images, or the group's (defaults first, then the group's own picture).
     const picture = list(e.images)[0] ?? list(type?.images)[0] ?? list(type?.image)[0];
     const image = pickImage(picture);
+    const logoUrl = image && mediaUrl(cfg, slug, image);
+    // The description is what the event's page shows (the type's defaults are already in `e`, and its
+    // default sections come first, like on the site); with nothing there, the group page's content.
+    const d = type?.defaults ?? {};
+    let page = pageBlocks(cfg, slug, { intro: text(e.notes || e.description), images: list(e.images), sections: [...sectionsOf(d.sections), ...sectionsOf(own.sections)] }, logoUrl);
+    if (!page.blocks.length && type) {
+      page = pageBlocks(cfg, slug, { intro: text(d.notes || d.description), images: list(d.images), sections: sectionsOf(type.sections) }, logoUrl);
+    }
+    const link = linkFor(cfg, slug, e, type);
+    const blocks = [...page.blocks, ...(link ? [{ kind: 'text', html: `<p>Más información: <a href="${link.replace(/"/g, '&quot;')}">${escapeHtml(link)}</a></p>` }] : [])];
+    const summary = plainText(page.firstText).slice(0, 140).trim();
     for (const date of list(e.date).map(isoDate).filter(Boolean)) {
       for (const time of list(e.times)) {
         const m = String(time).match(/^\s*([01]?\d|2[0-3])[:.]([0-5]\d)/);
@@ -134,7 +289,7 @@ export function desiredListings(cfg, now = Date.now()) {
           eventId: String(e.id),
           start: utc(start),
           ...venueFor(cfg, location),
-          description,
+          blocks,
           image,
           event: {
             name: { html: escapeHtml(title) },
@@ -206,7 +361,7 @@ async function organizerId(env, slug, cfg) {
     if (!(await optional(slug, () => call(env, `/organizers/${id}/`, { organizer })))) return id;
   } else {
     const created = await call(env, `/organizations/${env.EVENTBRITE_ORG_ID}/organizers/`, {
-      organizer: { ...organizer, website: `https://${slug.toLowerCase()}.parroquia.app` },
+      organizer: { ...organizer, website: siteUrl(cfg, slug) },
     });
     id = String(created.id);
     await q(env, 'UPDATE eventbrite_sites SET organizer_id = ? WHERE site = ?', id, slug).run();
@@ -277,20 +432,33 @@ async function logoId(env, slug, url, type = 'image-event-logo') {
   return id;
 }
 
-// The long "About this event" text is separate from the event, and versioned.
-async function setDescription(env, id, description) {
-  const hash = await hashOf(description);
+// The long "About this event" content is separate from the event, and versioned: text and
+// pictures in page order, then the link to the site.
+async function setDescription(env, slug, id, blocks) {
+  const hash = await hashOf(blocks);
   const row = await q(env, 'SELECT hash FROM eventbrite_content WHERE eb_id = ?', id).first();
-  if (row?.hash === hash || (!row && !description)) return;
+  if (row?.hash === hash || (!row && !blocks.length)) return;
+  const textModule = (html) => ({ type: 'text', data: { body: { type: 'text', text: html, alignment: 'left' } } });
+  const modules = [];
+  let complete = true;
+  for (const b of blocks) {
+    if (b.kind === 'text') {
+      modules.push(textModule(b.html));
+      continue;
+    }
+    const imageId = await optional(slug, () => logoId(env, slug, b.url, 'image-structured-content'));
+    if (imageId) modules.push({ type: 'image', data: { image: { type: 'image', image_id: imageId } } });
+    else complete = false;
+  }
   const current = await call(env, `/events/${id}/structured_content/?purpose=listing`, null, 'GET');
   const version = Number(current.page_version_number || 0) + 1;
-  const html = description.split(/\n+/).map((p) => `<p>${escapeHtml(p)}</p>`).join('');
   await call(env, `/events/${id}/structured_content/${version}/`, {
-    modules: [{ type: 'text', data: { body: { type: 'text', text: html, alignment: 'left' } } }],
+    modules: modules.length ? modules : [textModule('<p></p>')],
     publish: true,
     purpose: 'listing',
   });
-  await q(env, 'INSERT OR REPLACE INTO eventbrite_content (eb_id, hash) VALUES (?, ?)', id, hash).run();
+  // A picture that failed to upload is tried again on the next save.
+  if (complete) await q(env, 'INSERT OR REPLACE INTO eventbrite_content (eb_id, hash) VALUES (?, ?)', id, hash).run();
 }
 
 // A missing picture or text must not keep the event from being listed.
@@ -327,7 +495,7 @@ async function upsert(env, slug, cfg, want, row) {
     ticket = String((await call(env, `/events/${id}/ticket_classes/`, { ticket_class: TICKET })).id);
     await q(env, 'UPDATE eventbrite_events SET ticket_id = ? WHERE eb_id = ?', ticket, id).run();
   }
-  await optional(slug, () => setDescription(env, id, want.description));
+  await optional(slug, () => setDescription(env, slug, id, want.blocks));
   if (!published) {
     await call(env, `/events/${id}/publish/`);
     await q(env, 'UPDATE eventbrite_events SET published = 1 WHERE eb_id = ?', id).run();
@@ -341,7 +509,7 @@ async function reconcile(env, slug) {
   const now = Date.now();
   const { results } = await q(env, 'SELECT * FROM eventbrite_events WHERE site = ?', slug).all();
   // Listings that already started are history: never touched again.
-  const { pairs, leftover } = matchListings(desiredListings(cfg, now), results.filter((r) => Date.parse(r.start_utc) > now));
+  const { pairs, leftover } = matchListings(desiredListings(cfg, now, slug), results.filter((r) => Date.parse(r.start_utc) > now));
   const attempt = async (row, fn) => {
     await q(env, 'UPDATE eventbrite_sites SET locked_until = ? WHERE site = ?', Date.now() + LOCK_MS, slug).run();
     try {
